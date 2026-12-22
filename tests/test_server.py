@@ -695,3 +695,51 @@ def test_a_new_request_replaces_the_running_task(monkeypatch, spoken):
 
     asyncio.run(run())
 
+
+@pytest.mark.parametrize("text", ["Stop.", "arrête"])
+def test_a_typed_stop_word_while_a_task_runs_only_stops(monkeypatch, text):
+    asked = _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            await send(ws, "input.text.append", text=text)
+            await until(ws, "task.updated", title="first", state="stopped")
+            await asyncio.sleep(0.1)
+            assert not s.turn_busy() and len(asked) == 1
+            assert [t.title for t in s.tasks.list()] == ["first"]
+
+    asyncio.run(run())
+
+
+def test_a_blank_request_does_not_stop_the_running_task(monkeypatch):
+    _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            await send(ws, "input.text.append", text="  ")
+            await until(ws, "error", code="bad_event")
+            assert s.turn_busy() and not s.stopped
+
+    asyncio.run(run())
+
+
+def test_a_replace_keeps_the_talk_being_recorded(monkeypatch):
+    """The user talks again while the last talk is transcribed: the replace
+    must not cut the start off the new recording."""
+    _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            s.audio.extend(b"\x00\x10" * 40)
+            await s.heard("second")
+            assert bytes(s.audio) == b"\x00\x10" * 40
+            await s.stop()  # a real stop still drops it
+            assert not s.audio
+
+    asyncio.run(run())

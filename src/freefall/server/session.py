@@ -811,7 +811,11 @@ class Session:
                     await self.heard(d["text"])
                 else:
                     self.request_pointer = _point(d.get("pointer"))
-                    await self.replace()
+                    if not replay and self.turn_busy() and is_stop(d["text"]):
+                        await self.stop()  # like the spoken word: nothing starts
+                        return
+                    if d["text"].strip():  # a blank request is refused by start(): it stops nothing
+                        await self.replace()
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     await self.start(d["text"], user=not replay)
@@ -1098,7 +1102,8 @@ class Session:
         their mind."""
         if self.turn_busy():
             log(f"new request replaces task {self.current}")
-            await self.stop()
+            # The user may already be talking again: keep that recording whole.
+            await self.stop(drop_audio=False)
 
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
@@ -1675,13 +1680,14 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, drop_audio=True):
         self.stopping = True
         try:
             cancelled = []
             tools = []
-            self.drop_audio()
-            self.audio_overflow = False
+            if drop_audio:
+                self.drop_audio()
+                self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
