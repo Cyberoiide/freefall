@@ -36,8 +36,8 @@ pub mod ev {
     pub const MEMORY_SET: &str = "memory.set";
     pub const ROUTINES_SET: &str = "routines.set";
     pub const ANSWER_INSERT: &str = "answer.insert";
-    /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
-    /// the `draw` capability, which this client does not have yet.
+    /// Drawing feedback (docs/draw.md); sent only by clients with the `draw`
+    /// capability: the Linux `--listen` client (fork), not Windows yet.
     pub const DRAW_EVENT: &str = "draw.event";
     // brain -> client
     pub const SESSION_CREATED: &str = "session.created";
@@ -430,6 +430,18 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+/// `ink.draw`: a v1 overlay shape (the brain sends a dashed rect for
+/// `inspect`). `params` in pixels of the newest frame.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    pub params: Value,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -445,6 +457,7 @@ pub enum BrainEvent {
     LiveState(brain::LiveState),
     LiveTranscript(brain::LiveTranscript),
     LiveActivity(brain::LiveActivity),
+    InkDraw(InkDraw),
     Other(String),
 }
 
@@ -482,6 +495,7 @@ impl BrainEvent {
             ev::LIVE_ACTIVITY => {
                 data(&env).map_or_else(|_| BrainEvent::Other(env.kind.clone()), BrainEvent::LiveActivity)
             }
+            ev::INK_DRAW => data(&env).map_or_else(|_| BrainEvent::Other(env.kind.clone()), BrainEvent::InkDraw),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

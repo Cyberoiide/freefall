@@ -7,13 +7,15 @@ where the agent acts, leaves a trail and a ripple, and speaks in a bubble.
 A transparent layer-shell surface over the whole output that takes no input.
 
 Events come from freefall-linux --listen as JSON datagrams on
-$XDG_RUNTIME_DIR/freefall-overlay.sock:
+$XDG_RUNTIME_DIR/freefall-overlay.sock (FREEFALL_OVERLAY_SOCK names another):
   talk {on}, level {db}, task {state,title}, label {label}, say {text,ms}, say-end,
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
   scroll, open {target}, stopped, confirm {id,summary,seconds},
-  confirm-done {id,approved}, pointer {x,y}; Live mode (MYS-404): live {on,error},
+  confirm-done {id,approved}, pointer {x,y}, point {x,y}; Live mode (MYS-404): live {on,error},
   transcript {text} (what the user says), live-say {text} (what the Live model
-  answers; --speak never speaks it), hearing {active} (the user speaks).
+  answers; --speak never speaks it), hearing {active} (the user speaks); and the
+  drawings (MYS-410): draw {uid, shape, rect, points, anchor, ...}, draw.erase
+  {uids}, draw.clear, draw.copy.
 
 A confirmation shows the Mac's confirm pill (BuddyViews.ConfirmPill) in
 place of the state pill. The overlay takes no clicks: the user answers with
@@ -23,12 +25,18 @@ Wayland gives no global pointer position. With the input relay (MYS-408)
 the client sends pointer {x,y}, an estimate from your mouse's motion, and the
 companion follows it with the Mac's spring. Without it, the companion rests
 where the agent last put the pointer, and at a dock (bottom right) when idle.
+
+`freefall-overlay --render EVENTS.jsonl OUT.png` draws the same offscreen
+(screenshots and checks without a compositor; see render()).
 """
 
 import json
 import math
 import os
+import re
 import socket
+import subprocess
+import sys
 import time
 
 import gi
@@ -217,6 +225,9 @@ class Buddy:
         self.confirm = None
         self.last = time.monotonic()
         self.dirty = None
+        self.drawings = None
+        self.tracing = None  # (points, start, duration): the pen the companion holds
+        self.hold_until = 0.0  # stays where it showed something, even as the pointer moves
 
     def dock(self):
         return (self.w - 150.0, self.h - 140.0)
@@ -237,11 +248,29 @@ class Buddy:
 
     def fly(self, x, y, ripple):
         now = time.monotonic()
-        self.flight = Flight(self.tip, (float(x), float(y)), ripple, now)
+        self.flight = Flight(self.tip or self.dock(), (float(x), float(y)), ripple, now)
+        self.tracing = None  # a new place to go: the pen is put down
+
+    def trace(self, points, duration):
+        """Ink: fly to its start, then move along it like a hand holding the
+        pen (BuddyModel.trace). Returns when the ink starts, in seconds."""
+        now = time.monotonic()
+        self.fly(points[0][0], points[0][1], False)
+        begin = now + self.flight.dur + 0.05
+        self.tracing = (points, begin, duration)
+        self.hold_until = begin + duration + 1.5
+        return begin - now
 
     def event(self, ev):
         kind = ev.get("ev")
-        if kind == "talk":
+        if self.drawings is not None and self.drawings.event(ev, time.monotonic()):
+            return
+        if kind == "point":
+            # Guide: show a place; nothing is clicked, so no ripple. It stays
+            # there for the label's life (BuddyModel.point, guideInkSeconds).
+            self.fly(ev["x"], ev["y"], False)
+            self.hold_until = time.monotonic() + self.flight.dur + 6.0
+        elif kind == "talk":
             self.talking = bool(ev.get("on"))
             self.set_state("listening" if self.talking else "thinking")
         elif kind == "level":
@@ -333,7 +362,15 @@ class Buddy:
             if not self.live:
                 self.pointer = self.dock()
         self.tilt, self.scale = 0.0, 1.0
-        if self.flight:
+        tr = self.tracing
+        if tr and not self.flight and now >= tr[1]:
+            u = min(1.0, (now - tr[1]) / max(tr[2], 0.01))
+            self.tip, self.v = point_along(tr[0], u), (0.0, 0.0)
+            if u >= 1:
+                self.tracing = None
+                if not self.live:
+                    self.pointer = (self.tip[0] - REST[0], self.tip[1] - REST[1])
+        elif self.flight:
             pos, self.tilt, self.scale, u = self.flight.at(now)
             self.tip = pos
             if u >= 1:
@@ -344,7 +381,7 @@ class Buddy:
                 self.tip, self.v = t, (0.0, 0.0)
                 if not self.live:
                     self.pointer = (t[0] - REST[0], t[1] - REST[1])
-        elif self.state not in ("working", "waiting"):
+        elif self.state not in ("working", "waiting") and now >= self.hold_until:
             tx, ty = self.pointer[0] + REST[0], self.pointer[1] + REST[1]
             ax = K * (tx - self.tip[0]) - DAMP * self.v[0]
             ay = K * (ty - self.tip[1]) - DAMP * self.v[1]
@@ -369,6 +406,8 @@ class Buddy:
         cr.set_source_rgba(0, 0, 0, 0)
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
+        if self.drawings is not None:
+            self.drawings.draw(cr, now)  # under the companion
         box = [1e9, 1e9, -1e9, -1e9]
 
         def grow(x0, y0, x1, y1):
@@ -656,10 +695,817 @@ class Buddy:
         return (x - 20, y - 12, x + w + 20, y + h + 24)
 
 
+# ------------------------------------------------------------ drawings (MYS-410)
+# A port of the macOS drawing layer: Draw.swift, DrawGeometry.swift and
+# DrawLayer.swift. freefall-linux places every drawing in screen points and
+# keeps the limits; this draws it, fades it and places cards and labels.
+# The overlay takes no clicks: the answer card's Copy and close are drawn as
+# on the Mac, but `copy` and `clear` come from the FIFO (sway keys), and an
+# answer fades after a reading time instead of waiting for its close button.
+
+DRAW_COLORS = {
+    "red": "FF3B30", "orange": "FF9500", "yellow": "FFCC00", "green": "34C759", "mint": "00C7BE",
+    "teal": "30B0C7", "cyan": "32ADE6", "blue": "007AFF", "indigo": "5856D6", "purple": "AF52DE",
+    "pink": "FF2D55", "brown": "A2845E", "gray": "8E8E93", "white": "FFFFFF", "black": "000000",
+}
+SUNKEN = hexc("15171C")
+MONO = os.environ.get("FREEFALL_OVERLAY_MONO", "JetBrains Mono, DejaVu Sans Mono, monospace")
+FADE_IN, FADE_OUT = 0.15, 0.8
+BADGE, MARK, MARK_SPAN, CARD_HEADER = 26.0, 14.0, 18.0, 20.0
+CARD_WIDTH, ANSWER_W, ANSWER_MAX_H = 260.0, 380.0, 420.0
+INK_SHAPES = ("stroke", "pen", "marker")
+
+
+def draw_color(name):
+    if not name:
+        return CANOPY
+    name = str(name).lower()
+    if name in DRAW_COLORS:
+        return hexc(DRAW_COLORS[name])
+    if name.startswith("#") and len(name) in (7, 9):
+        try:
+            # Never fainter than the parser's floor (#RRGGBB40).
+            a = max(int(name[7:9], 16), 0x40) / 255 if len(name) == 9 else 1.0
+            return hexc(name[1:7], a)
+        except ValueError:
+            pass
+    return CANOPY
+
+
+def clamp01(v):
+    return min(1.0, max(0.0, v))
+
+
+def poly_len(pts):
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+def along(pts, k):
+    """The first fraction `k` of a polyline, by length."""
+    if k >= 1 or len(pts) < 2:
+        return pts
+    left = max(k, 0.0) * poly_len(pts)
+    out = [pts[0]]
+    for a, b in zip(pts, pts[1:]):
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        if left <= d:
+            u = left / d if d else 0
+            out.append((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u))
+            return out
+        out.append(b)
+        left -= d
+    return out
+
+
+def point_along(pts, k):
+    return along(pts, k)[-1] if pts else None
+
+
+def arrow_control(a, b, straight):
+    """Control point of a curved arrow, bending up the screen (DrawGeometry.arrowControl)."""
+    if straight:
+        return None
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    d = math.hypot(dx, dy)
+    if d <= 1:
+        return None
+    n = (-dy / d, dx / d)
+    if n[1] > 0 or (n[1] == 0 and n[0] > 0):
+        n = (-n[0], -n[1])
+    bend = min(d * 0.2, 80)
+    return ((a[0] + b[0]) / 2 + n[0] * bend, (a[1] + b[1]) / 2 + n[1] * bend)
+
+
+def smooth(pts, steps=10):
+    """Catmull-Rom through every point, sampled (DrawGeometry Smooth.segments)."""
+    if len(pts) < 2:
+        return list(pts)
+    out = [pts[0]]
+    for i in range(len(pts) - 1):
+        p0, p1, p2, p3 = pts[max(0, i - 1)], pts[i], pts[i + 1], pts[min(len(pts) - 1, i + 2)]
+        c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
+        c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
+        for s in range(1, steps + 1):
+            t = s / steps
+            u = 1 - t
+            out.append((u**3 * p1[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t**3 * p2[0],
+                        u**3 * p1[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t**3 * p2[1]))
+    return out
+
+
+def rounded_points(x, y, w, h, r):
+    """A rounded rect as a closed polyline from its top-left, clockwise."""
+    r = max(0.0, min(r, w / 2, h / 2))
+    out = []
+    for cx, cy, a0 in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180)):
+        for i in range(9):
+            a = math.radians(a0 + 90 * i / 8)
+            out.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    out.append(out[0])
+    return out
+
+
+def edge_point(r, p):
+    """Where the segment from `p` to the centre of rect `r` enters it."""
+    cx, cy = r[0] + r[2] / 2, r[1] + r[3] / 2
+    dx, dy = p[0] - cx, p[1] - cy
+    if dx == 0 and dy == 0:
+        return (cx, cy)
+    tx = math.inf if dx == 0 else (r[2] / 2) / abs(dx)
+    ty = math.inf if dy == 0 else (r[3] / 2) / abs(dy)
+    t = min(tx, ty, 1)
+    return (cx + dx * t, cy + dy * t)
+
+
+def place_card(size, near, bounds, margin=16.0, top=40.0):
+    """OverlayGeometry.placeCard: right of the target, else left, else below; no target: top right."""
+    bx, by, bw, bh = bounds
+    ax0, ay0, ax1, ay1 = bx + margin, by + top, bx + bw - margin, by + bh - margin
+    w, h = size
+
+    def inside(r):
+        return ax0 <= r[0] <= ax1 and ay0 <= r[1] <= ay1 and ax0 <= r[0] + w <= ax1
+
+    if near is not None:
+        nx, ny, nw, nh = near
+        right, left, below = (nx + nw + 14, ny), (nx - 14 - w, ny), (nx, ny + nh + 14)
+        x, y = next((c for c in (right, left, below) if inside(c)), right)
+    else:
+        x, y = ax1 - w, ay0
+    x = min(max(x, ax0), ax1 - w)
+    y = min(max(y, ay0), max(ay0, ay1 - h))
+    return (x, y, w, h)
+
+
+def markup(s):
+    """Inline markdown (`code`, **bold**, *italic*) as Pango markup. Links were made plain by the brain."""
+    parts = re.split(r"(`[^`\n]+`)", s)
+    out = []
+    for p in parts:
+        if len(p) >= 2 and p.startswith("`") and p.endswith("`"):
+            out.append('<span font_family="%s" background="#15171C">%s</span>'
+                       % (GLib.markup_escape_text(MONO.split(",")[0]), GLib.markup_escape_text(p[1:-1])))
+            continue
+        e = GLib.markup_escape_text(p)
+        e = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", e)
+        e = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", e)
+        e = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", e)
+        out.append(e)
+    return "".join(out)
+
+
+def mlayout(cr, text, px, weight=Pango.Weight.NORMAL, width=None, family=None):
+    """A wrapped Pango layout of inline markdown."""
+    lay = PangoCairo.create_layout(cr)
+    fd = Pango.FontDescription.from_string(family or FONT)
+    fd.set_absolute_size(px * Pango.SCALE)
+    fd.set_weight(weight)
+    lay.set_font_description(fd)
+    try:
+        lay.set_markup(markup(text), -1)
+    except GLib.Error:
+        lay.set_text(text, -1)
+    if width:
+        lay.set_width(int(width * Pango.SCALE))
+        lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+    return lay
+
+
+def answer_blocks(text):
+    """AnswerBlock.parse: headings, paragraphs, bullets, numbered steps, code and rules."""
+    out, para, code = [], [], None
+
+    def flush():
+        if para:
+            out.append(("p", " ".join(para)))
+            para.clear()
+
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if line.startswith("```"):
+            if code is not None:
+                out.append(("code", "\n".join(code)))
+                code = None
+            else:
+                flush()
+                code = []
+            continue
+        if code is not None:
+            code.append(raw)
+            continue
+        if not line:
+            flush()
+            continue
+        if m := re.match(r"^(#{1,3})\s+", line):
+            flush()
+            out.append(("h%d" % len(m.group(1)), line[m.end():]))
+        elif line in ("---", "***"):
+            flush()
+            out.append(("rule", ""))
+        elif m := re.match(r"^[-*•]\s+", line):
+            flush()
+            out.append(("li", line[m.end():]))
+        elif m := re.match(r"^(\d{1,3})[.)]\s+", line):
+            flush()
+            out.append(("ol%s" % m.group(1), line[m.end():]))
+        else:
+            para.append(line)
+    if code is not None:
+        out.append(("code", "\n".join(code)))
+    flush()
+    return out
+
+
+def soft_shadow(cr, path_fn, alpha=0.25, dy=2.0, spread=4):
+    """Cairo has no blur: a few widening strokes under the shape."""
+    for i in range(spread, 0, -1):
+        cr.save()
+        cr.translate(0, dy)
+        path_fn()
+        cr.set_source_rgba(0, 0, 0, alpha / spread)
+        cr.set_line_width(i * 2)
+        cr.stroke_preserve()
+        cr.fill()
+        cr.restore()
+
+
+def freefall_mark(cr, x, y, disc, ink):
+    """The Freefall mark: a disc with an "F" that starts every drawn word."""
+    cr.new_path()  # show_layout leaves a current point; arc would join it
+    cr.arc(x, y, MARK / 2, 0, 2 * math.pi)
+    cr.set_source_rgba(*disc)
+    cr.fill()
+    lay, w, h = layout(cr, "F", 9.5, Pango.Weight.HEAVY)
+    cr.move_to(x - w / 2, y - h / 2)
+    cr.set_source_rgba(*ink)
+    PangoCairo.show_layout(cr, lay)
+
+
+def bubble_glyph(cr, x, y, color, s=1.0):
+    """Stand-in for the SF Symbol text.bubble.fill (no SF Symbols here)."""
+    rounded(cr, x, y, 12 * s, 9 * s, 3 * s)
+    cr.move_to(x + 2.5 * s, y + 8 * s)
+    cr.line_to(x + 2 * s, y + 11.5 * s)
+    cr.line_to(x + 6 * s, y + 8.5 * s)
+    cr.close_path()
+    cr.set_source_rgba(*color)
+    cr.fill()
+    cr.set_source_rgba(*SOLID[:3], 0.9)
+    for i in range(2):
+        cr.rectangle(x + 3 * s, y + (3 + 2.5 * i) * s, (6 - 2 * i) * s, 1.1 * s)
+    cr.fill()
+
+
+class Drawing:
+    def __init__(self, ev, now):
+        self.uid = ev["uid"]
+        self.shape = ev.get("shape", "box")
+        self.rect = [float(v) for v in ev.get("rect") or (0, 0, 0, 0)]
+        self.points = [(float(p[0]), float(p[1])) for p in ev.get("points") or []]
+        self.anchor = tuple(float(v) for v in ev.get("anchor") or self.rect[:2])
+        self.placed = bool(ev.get("placed", True))
+        self.on_element = bool(ev.get("on_element"))
+        self.text = ev.get("text") or ""
+        self.color = draw_color(ev.get("color"))
+        self.width = ev.get("width")
+        self.step = ev.get("step") or 1
+        self.straight = bool(ev.get("straight"))
+        self.draw_time = float(ev.get("draw_time") or 0.45)
+        self.start = now
+        life = ev.get("life")
+        self.until = math.inf if life is None else now + self.draw_time + float(life)
+        self.copied = False
+        self.card = None  # (surface, pad, w, h): cards are drawn once, then painted
+        self.box = None
+
+    def delay(self, dt):
+        self.start += dt
+        self.until += dt
+
+    @property
+    def is_card(self):
+        return self.shape in ("card", "answer")
+
+    def line_width(self):
+        if self.width:
+            return float(self.width)
+        return {"marker": 16.0, "arrow": 3.5, "stroke": 3.5, "pen": 3.5, "inspect": 2.0}.get(self.shape, 3.0)
+
+    def opacity(self, t):
+        k_in = clamp01((t - self.start) / FADE_IN)
+        k_out = 1.0 if self.until == math.inf else clamp01((self.until + FADE_OUT - t) / FADE_OUT)
+        return k_in * k_out
+
+    def progress(self, t):
+        if self.draw_time <= 0:
+            return 1.0
+        u = clamp01((t - self.start) / self.draw_time)
+        return u if self.shape in INK_SHAPES else 1 - (1 - u) ** 3
+
+    def gone(self, t):
+        return t > self.until + FADE_OUT
+
+    def animating(self, t):
+        return t < self.start + max(self.draw_time, FADE_IN) + 0.05 or t > self.until
+
+    def path(self):
+        x, y, w, h = self.rect
+        s = self.shape
+        if s in ("box", "highlight", "inspect"):
+            return rounded_points(x, y, w, h, 6 if s == "inspect" else min(8, min(w, h) / 3))
+        if s in ("circle", "ellipse"):
+            cx, cy, rx, ry = x + w / 2, y + h / 2, w / 2, h / 2
+            # From the top, the way a hand draws it.
+            return [(cx + rx * math.cos(-math.pi / 2 + 2 * math.pi * i / 72),
+                     cy + ry * math.sin(-math.pi / 2 + 2 * math.pi * i / 72)) for i in range(73)]
+        if s == "line":
+            return self.points[:1] + self.points[-1:]
+        if s == "arrow" and len(self.points) >= 2:
+            a, b = self.points[0], self.points[-1]
+            c = arrow_control(a, b, self.straight)
+            if c is None:
+                return [a, b]
+            return [((1 - t) ** 2 * a[0] + 2 * (1 - t) * t * c[0] + t * t * b[0],
+                     (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * c[1] + t * t * b[1]) for t in (i / 32 for i in range(33))]
+        if s in INK_SHAPES:
+            return smooth(self.points)
+        return None
+
+
+class Drawings:
+    """Every drawing on the output (DrawBoard plus DrawLayerContent)."""
+
+    def __init__(self, buddy):
+        self.buddy = buddy
+        self.items = []
+        self.changed = False
+
+    @property
+    def w(self):
+        return self.buddy.w
+
+    @property
+    def h(self):
+        return self.buddy.h
+
+    def event(self, ev, now):
+        kind = ev.get("ev")
+        if kind == "draw":
+            d = Drawing(ev, now)
+            if d.shape in ("pen", "marker") and len(d.points) >= 2:
+                d.delay(self.buddy.trace(d.points, d.draw_time))
+            self.items = [i for i in self.items if i.uid != d.uid] + [d]
+        elif kind == "draw.erase":
+            gone = set(ev.get("uids") or [])
+            self.items = [i for i in self.items if i.uid not in gone]
+        elif kind == "draw.clear":
+            self.items = []
+        elif kind == "draw.copy":
+            self.copy()
+        else:
+            return False
+        self.changed = True
+        return True
+
+    def copy(self):
+        answers = [i for i in self.items if i.shape == "answer"]
+        if not answers:
+            return
+        a = answers[-1]
+        try:
+            p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+            p.communicate(a.text.strip().encode(), timeout=2)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("copy: wl-copy failed: %s" % e, flush=True)
+            return
+        a.copied, a.card = True, None
+
+    def step(self, now):
+        """Drop what has faded. True when the whole surface should redraw."""
+        before = len(self.items)
+        self.items = [i for i in self.items if not i.gone(now)]
+        dirty = self.changed or len(self.items) != before or any(i.animating(now) for i in self.items)
+        self.changed = False
+        return dirty
+
+    def draw(self, cr, now):
+        clip = cr.clip_extents()
+        bounds = (0.0, 0.0, float(self.w), float(self.h))
+        for it in self.items:
+            if it.is_card or (it.box and not self.touches(it.box, clip)):
+                continue
+            it.box = self.draw_shape(cr, it, now, bounds)
+        for it in self.items:
+            if it.is_card:
+                it.box = self.draw_card(cr, it, now, bounds)
+
+    @staticmethod
+    def touches(b, clip):
+        return b[0] < clip[2] and clip[0] < b[2] and b[1] < clip[3] and clip[1] < b[3]
+
+    # ---------------------------------------------------------------- shapes
+    def draw_shape(self, cr, it, now, bounds):
+        alpha = it.opacity(now)
+        x, y, w, h = it.rect
+        box = [x - 40, y - 40, x + w + 40, y + h + 40]
+        for px, py in it.points:
+            box = [min(box[0], px - 40), min(box[1], py - 40), max(box[2], px + 40), max(box[3], py + 40)]
+        if alpha <= 0.001:
+            return box
+        k = it.progress(now)
+        cr.save()
+        cr.push_group()
+        if it.shape == "step":
+            box = self.grow(box, self.badge(cr, it, k, bounds))
+        elif it.shape == "label":
+            box = self.grow(box, self.pill(cr, it.text, it.anchor, it.color))
+        elif it.shape == "text":
+            box = self.grow(box, self.plain_text(cr, it.text, it.anchor, it.color))
+        else:
+            full = it.path()
+            if full and len(full) >= 2:
+                pts = along(full, k)
+                lw = it.line_width()
+                if it.shape == "marker":
+                    self.poly(cr, pts, lw, (*it.color[:3], 0.38 * it.color[3]))
+                elif it.shape == "inspect":
+                    self.poly(cr, pts, lw, it.color, dash=(6, 4))
+                else:
+                    for extra, a in ((11, 0.10), (7, 0.14), (4, 0.18)):  # the glow (blur 5)
+                        self.poly(cr, pts, lw + extra, (*it.color[:3], a * it.color[3]))
+                    self.poly(cr, pts, lw + 2.5, (0, 0, 0, 0.28))
+                    self.poly(cr, pts, lw, it.color)
+                    if it.shape in ("box", "highlight") and k >= 1:
+                        self.trace_poly(cr, full)
+                        cr.set_source_rgba(*it.color[:3], 0.08)
+                        cr.fill()
+                    if it.shape == "arrow" and k > 0.8:
+                        self.head(cr, it, lw, min(1.0, (k - 0.8) / 0.2))
+                if it.text and k > 0.6 and it.shape != "inspect":
+                    cr.push_group()
+                    r = self.pill(cr, it.text, self.label_anchor(cr, it, bounds), it.color)
+                    cr.pop_group_to_source()
+                    cr.paint_with_alpha(min(1.0, (k - 0.6) / 0.4))
+                    box = self.grow(box, r)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha)
+        cr.restore()
+        return box
+
+    @staticmethod
+    def grow(box, r):
+        return [min(box[0], r[0] - 12), min(box[1], r[1] - 12), max(box[2], r[0] + r[2] + 12), max(box[3], r[1] + r[3] + 12)]
+
+    @staticmethod
+    def trace_poly(cr, pts):
+        cr.new_path()
+        cr.move_to(*pts[0])
+        for p in pts[1:]:
+            cr.line_to(*p)
+
+    def poly(self, cr, pts, width, rgba, dash=None):
+        self.trace_poly(cr, pts)
+        cr.set_source_rgba(*rgba)
+        cr.set_line_width(width)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_dash(dash or ())
+        cr.stroke()
+        cr.set_dash(())
+
+    def head(self, cr, it, width, a):
+        p0, b = it.points[0], it.points[-1]
+        c = arrow_control(p0, b, it.straight)
+        f = c or p0
+        ang = math.atan2(b[1] - f[1], b[0] - f[0])
+        size, spread = 11 + width * 1.6, math.pi / 7
+        l = (b[0] - math.cos(ang - spread) * size, b[1] - math.sin(ang - spread) * size)
+        r = (b[0] - math.cos(ang + spread) * size, b[1] - math.sin(ang + spread) * size)
+        for fill in (False, True):
+            cr.move_to(*b)
+            cr.line_to(*l)
+            cr.line_to(*r)
+            cr.close_path()
+            if fill:
+                cr.set_source_rgba(*it.color[:3], it.color[3] * a)
+                cr.fill()
+            else:
+                cr.set_source_rgba(0, 0, 0, 0.28 * a)
+                cr.set_line_width(2.5)
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                cr.stroke()
+
+    def pill_size(self, cr, text):
+        lay, tw, th = layout(cr, text, 12.5, Pango.Weight.SEMIBOLD, width=280)
+        return lay, tw + 20 + MARK_SPAN, max(22.0, th + 8), th
+
+    def pill(self, cr, text, anchor, color):
+        """A label pill, its top centred on `anchor` (DrawRenderer.pill)."""
+        if not text:
+            return (anchor[0], anchor[1], 0, 0)
+        lay, w, h, th = self.pill_size(cr, text)
+        x, y = anchor[0] - w / 2, anchor[1]
+
+        def shape():
+            rounded(cr, x, y, w, h, h / 2)
+
+        soft_shadow(cr, shape)
+        shape()
+        cr.set_source_rgba(*color[:3], 1)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.85)
+        cr.set_line_width(1)
+        cr.stroke()
+        freefall_mark(cr, x + 8 + MARK / 2, y + h / 2, (1, 1, 1, 1), color)
+        cr.move_to(x + 8 + MARK_SPAN + 2, y + h / 2 - th / 2)
+        cr.set_source_rgba(1, 1, 1, 1)
+        PangoCairo.show_layout(cr, lay)
+        return (x, y, w, h)
+
+    def label_anchor(self, cr, it, bounds):
+        """Beside the shape when there is room, else under it, else over it (DrawMetrics.labelAnchor)."""
+        _, w, h, _ = self.pill_size(cr, it.text)
+        bx, by, bw, bh = bounds
+        if it.shape in ("arrow", "line") and it.points:
+            a, b = it.points[0], it.points[-1]
+            return (a[0], a[1] - h - 8 if a[1] <= b[1] else a[1] + 8)
+        if it.shape == "step":
+            ax, ay = it.anchor
+            left = (ax - BADGE / 2 - 6 - w / 2, ay - h / 2)
+            if left[0] - w / 2 >= bx + 8:
+                return left
+            return (ax + BADGE / 2 + 6 + w / 2, ay - h / 2)
+        x, y, rw, rh = it.rect
+        side = (x + rw + 10 + w / 2, y + rh / 2 - h / 2)
+        if side[0] + w / 2 <= bx + bw - 8:
+            return side
+        if y + rh + 8 + h + 8 > by + bh:
+            return (x + rw / 2, y - h - 8)
+        return (x + rw / 2, y + rh + 8)
+
+    def plain_text(self, cr, text, p, color):
+        freefall_mark(cr, p[0] + MARK / 2, p[1], color, (1, 1, 1, 1))
+        lay, tw, th = layout(cr, text, 15, Pango.Weight.SEMIBOLD)
+        tx, ty = p[0] + MARK_SPAN, p[1] - th / 2
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (0, 1.5)):  # the dark halo
+            cr.move_to(tx + dx, ty + dy)
+            cr.set_source_rgba(0, 0, 0, 0.28)
+            PangoCairo.show_layout(cr, lay)
+        cr.move_to(tx, ty)
+        cr.set_source_rgba(*color)
+        PangoCairo.show_layout(cr, lay)
+        return (p[0], ty, MARK_SPAN + tw, th)
+
+    def badge(self, cr, it, k, bounds):
+        """A numbered step badge with a small pop: 0.6 -> 1.08 -> 1."""
+        px, py = it.anchor
+        s = 0.6 + 0.48 * k / 0.7 if k < 0.7 else 1.08 - 0.08 * (k - 0.7) / 0.3
+        d = BADGE * s
+
+        def disc():
+            cr.new_path()
+            cr.arc(px, py, d / 2, 0, 2 * math.pi)
+
+        soft_shadow(cr, disc, alpha=0.3)
+        disc()
+        cr.set_source_rgba(*it.color[:3], 1)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 1)
+        cr.set_line_width(2)
+        cr.stroke()
+        lay, w, h = layout(cr, str(it.step), 13 * s, Pango.Weight.BOLD)
+        cr.move_to(px - w / 2, py - h / 2)
+        PangoCairo.show_layout(cr, lay)
+        r = (px - d / 2, py - d / 2, d, d)
+        if it.text and k > 0.5:
+            p = self.pill(cr, it.text, self.label_anchor(cr, it, bounds), it.color)
+            x0, y0 = min(r[0], p[0]), min(r[1], p[1])
+            r = (x0, y0, max(r[0] + r[2], p[0] + p[2]) - x0, max(r[1] + r[3], p[1] + p[3]) - y0)
+        return r
+
+    # ----------------------------------------------------------------- cards
+    def draw_card(self, cr, it, now, bounds):
+        if it.card is None:
+            it.card = self.render_answer(it) if it.shape == "answer" else self.render_note(it)
+        surf, pad, w, h = it.card
+        if it.shape == "answer":
+            target = None
+            if it.placed:
+                target = it.rect if it.on_element else (it.anchor[0], it.anchor[1], 0, 0)
+            r = place_card((w, h), target, bounds)
+        else:
+            target = (it.anchor[0], it.anchor[1], 0, 0)
+            r = place_card((w, h), (it.anchor[0] - 1, it.anchor[1] - 1, 2, 2), bounds, margin=8, top=8)
+        alpha = it.opacity(now)
+        if alpha <= 0.001:
+            return [r[0] - pad, r[1] - pad, r[0] + w + pad, r[1] + h + pad]
+        if target is not None:
+            self.connector(cr, it, r, target, alpha)
+        k = it.progress(now)
+        cr.save()
+        cr.translate(r[0], r[1])
+        s = 0.96 + 0.04 * k
+        cr.scale(s, s)
+        cr.set_source_surface(surf, -pad, -pad)
+        cr.paint_with_alpha(alpha)
+        cr.restore()
+        return [r[0] - pad, r[1] - pad, r[0] + w + pad, r[1] + h + pad]
+
+    def connector(self, cr, it, card, target, alpha):
+        """A thin dashed line from a card to what it is about."""
+        tc = (target[0] + target[2] / 2, target[1] + target[3] / 2)
+        f = edge_point(card, tc)
+        t = edge_point((target[0] - 4, target[1] - 4, target[2] + 8, target[3] + 8), f)
+        if math.hypot(t[0] - f[0], t[1] - f[1]) <= 12:
+            return
+        col = (*it.color[:3], it.color[3] * alpha * 0.8)
+        self.poly(cr, [f, t], 1.5, col, dash=(4, 4))
+        cr.new_path()
+        cr.arc(t[0], t[1], 3, 0, 2 * math.pi)
+        cr.set_source_rgba(*col)
+        cr.fill()
+
+    @staticmethod
+    def card_surface(w, h, pad):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(math.ceil(w + 2 * pad)), int(math.ceil(h + 2 * pad)))
+        cr = cairo.Context(surf)
+        cr.translate(pad, pad)
+        return surf, cr
+
+    def header(self, cr, x, y, color, size=11.0):
+        bubble_glyph(cr, x, y + 2, color, s=size / 11)
+        lay, _, th = layout(cr, "Freefall", 11, Pango.Weight.MEDIUM)
+        cr.move_to(x + 12 * size / 11 + 6, y + 8 - th / 2)
+        cr.set_source_rgba(*INK2)
+        PangoCairo.show_layout(cr, lay)
+
+    def render_note(self, it):
+        """A short glass note headed "Freefall" (NoteCard), drawn once."""
+        tmp = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        lay = mlayout(tmp, it.text, 12.5, width=CARD_WIDTH - 36)
+        tw, th = lay.get_pixel_size()
+        w, h, pad = min(CARD_WIDTH + 20, max(120.0, tw + 36)), th + 22 + CARD_HEADER, 24
+        surf, cr = self.card_surface(w, h, pad)
+        surface(cr, lambda: rounded(cr, 0, 0, w, h, 10))
+        rounded(cr, 4, 8, 3, h - 16, 1.5)
+        cr.set_source_rgba(*it.color[:3], 1)
+        cr.fill()
+        self.header(cr, 14, 11, it.color)
+        lay = mlayout(cr, it.text, 12.5, width=w - 28)
+        cr.move_to(14, 11 + CARD_HEADER - 4 + 4)
+        cr.set_source_rgba(*INK)
+        PangoCairo.show_layout(cr, lay)
+        return surf, pad, w, h
+
+    def render_answer(self, it):
+        """The written answer (AnswerCard): headings, steps, lists and code. It
+        cannot scroll here (no input), so a long answer is cut at the card's
+        420 pt and says so; `copy` still takes all of it."""
+        tmp = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        inner = ANSWER_W - 28
+        blocks = []
+        for kind, text in answer_blocks(it.text):
+            if kind in ("h1", "h2", "h3"):
+                lay = mlayout(tmp, text, 15 if kind == "h1" else 13.5, Pango.Weight.SEMIBOLD, width=inner)
+                blocks.append((kind, lay, 2))
+            elif kind == "p":
+                blocks.append((kind, mlayout(tmp, text, 13, width=inner), 0))
+            elif kind == "li":
+                blocks.append((kind, mlayout(tmp, text, 13, width=inner - 12), 0))
+            elif kind.startswith("ol"):
+                blocks.append((kind, mlayout(tmp, text, 13, width=inner - 25), 0))
+            elif kind == "code":
+                lay = PangoCairo.create_layout(tmp)
+                fd = Pango.FontDescription.from_string(MONO)
+                fd.set_absolute_size(11 * Pango.SCALE)
+                lay.set_font_description(fd)
+                lay.set_text(text, -1)
+                lay.set_width(int((inner - 16) * Pango.SCALE))
+                lay.set_wrap(Pango.WrapMode.CHAR)
+                blocks.append((kind, lay, 0))
+            else:
+                blocks.append((kind, None, 0))
+
+        def height(kind, lay, top):
+            if lay is None:
+                return 1
+            h = lay.get_pixel_size()[1] + top
+            return h + 16 if kind == "code" else max(h, 18) if kind.startswith("ol") else h
+
+        head_h, body_max = 36.0, ANSWER_MAX_H - 40
+        total = 4 + sum(height(*b) for b in blocks) + 8 * max(0, len(blocks) - 1) + 14
+        cut = total > body_max
+        if cut:
+            room, kept = body_max - 4 - 14 - 22, []
+            for kind, lay, top in blocks:
+                bh = height(kind, lay, top)
+                if bh + (8 if kept else 0) <= room:
+                    kept.append((kind, lay, top))
+                    room -= bh + (8 if kept[1:] else 0)
+                    continue
+                avail = room - (8 if kept else 0) - top
+                if lay is not None and kind != "code" and avail > 30:
+                    lay.set_height(int(avail * Pango.SCALE))
+                    lay.set_ellipsize(Pango.EllipsizeMode.END)
+                    kept.append((kind, lay, top))
+                break
+            blocks = kept
+        body = 4 + sum(height(*b) for b in blocks) + 8 * max(0, len(blocks) - 1) + 14 + (22 if cut else 0)
+        w, h, pad = ANSWER_W, head_h + min(body, body_max), 28
+        surf, cr = self.card_surface(w, h, pad)
+        surface(cr, lambda: rounded(cr, 0, 0, w, h, 14))
+        self.header(cr, 14, 13, it.color, size=12)
+        # Copy and close, right-aligned (drawn as on the Mac; the keys work them here).
+        x = w - 14
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        for kind in ("close", "copy"):
+            label = None if kind == "close" else ("Copied" if it.copied else "Copy")
+            lay, tw, th = layout(cr, label, 11, Pango.Weight.MEDIUM) if label else (None, 0, 0)
+            bw = 22 if label is None else 8 + 10 + 4 + tw + 8
+            x -= bw
+            rounded(cr, x, 10, bw, 22, 11)
+            cr.set_source_rgba(*INK[:3], 0.06)
+            cr.fill()
+            cr.set_source_rgba(*INK2)
+            cr.set_line_width(1.6)
+            if kind == "close":
+                cx, cy = x + 11, 21
+                for a, b in (((-3.5, -3.5), (3.5, 3.5)), ((3.5, -3.5), (-3.5, 3.5))):
+                    cr.move_to(cx + a[0], cy + a[1])
+                    cr.line_to(cx + b[0], cy + b[1])
+                cr.stroke()
+            else:
+                ix = x + 8
+                if it.copied:
+                    cr.move_to(ix + 1, 21)
+                    cr.line_to(ix + 4, 24)
+                    cr.line_to(ix + 9, 18)
+                    cr.stroke()
+                else:
+                    cr.set_line_width(1.3)
+                    rounded(cr, ix + 3, 16, 6, 7.5, 1.5)
+                    cr.stroke()
+                    rounded(cr, ix + 0.5, 18.5, 6, 7.5, 1.5)
+                    cr.set_source_rgba(*SURFACE[:3], 1)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(*INK2)
+                    cr.stroke()
+                cr.move_to(ix + 10 + 4, 21 - th / 2)
+                PangoCairo.show_layout(cr, lay)
+            x -= 6
+        y = head_h + 4
+        for i, (kind, lay, top) in enumerate(blocks):
+            if i:
+                y += 8
+            bh = height(kind, lay, top)
+            if kind == "rule":
+                cr.rectangle(14, y, inner, 1)
+                cr.set_source_rgba(*HAIRLINE[:3], 0.14)
+                cr.fill()
+            elif kind == "code":
+                rounded(cr, 14, y, inner, bh, 6)
+                cr.set_source_rgba(*SUNKEN)
+                cr.fill()
+                cr.move_to(22, y + 8)
+                cr.set_source_rgba(*INK)
+                PangoCairo.show_layout(cr, lay)
+            else:
+                first = lay.get_line_readonly(0)
+                _, logical = first.get_pixel_extents()
+                mid = y + top + logical.height / 2
+                tx = 14
+                cr.new_path()
+                if kind == "li":
+                    cr.arc(14 + 2.5, mid, 2.5, 0, 2 * math.pi)
+                    cr.set_source_rgba(*it.color[:3], 1)
+                    cr.fill()
+                    tx = 14 + 12
+                elif kind.startswith("ol"):
+                    cr.arc(14 + 9, mid, 9, 0, 2 * math.pi)
+                    cr.set_source_rgba(*it.color[:3], 1)
+                    cr.fill()
+                    nl, nw, nh = layout(cr, kind[2:], 11, Pango.Weight.BOLD)
+                    cr.move_to(14 + 9 - nw / 2, mid - nh / 2)
+                    cr.set_source_rgba(1, 1, 1, 1)
+                    PangoCairo.show_layout(cr, nl)
+                    tx = 14 + 25
+                cr.move_to(tx, y + top)
+                cr.set_source_rgba(*INK)
+                PangoCairo.show_layout(cr, lay)
+            y += bh
+        if cut:
+            lay, _, th = layout(cr, "Cut to fit. Copy takes the whole answer.", 11, Pango.Weight.MEDIUM)
+            cr.move_to(14, h - 14 - th)
+            cr.set_source_rgba(*INK2)
+            PangoCairo.show_layout(cr, lay)
+        return surf, pad, w, h
+
+
 class Overlay(Gtk.Window):
     def __init__(self):
         super().__init__()
         self.buddy = Buddy(self)
+        self.buddy.drawings = Drawings(self.buddy)
         GtkLayerShell.init_for_window(self)
         GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
         GtkLayerShell.set_namespace(self, "freefall-overlay")
@@ -698,15 +1544,65 @@ class Overlay(Gtk.Window):
         if self.prev_box:
             box = (min(box[0], self.prev_box[0]), min(box[1], self.prev_box[1]),
                    max(box[2], self.prev_box[2]), max(box[3], self.prev_box[3]))
-        if b.flight:
-            box = (0, 0, b.w, b.h)  # a flight crosses the screen: cheap enough for its second
+        if b.flight or b.drawings.step(now):
+            # A flight crosses the screen, drawings come, go and animate:
+            # cheap enough for their second.
+            box = (0, 0, b.w, b.h)
         x0, y0 = max(0, int(box[0]) - 4), max(0, int(box[1]) - 4)
         self.queue_draw_area(x0, y0, int(box[2]) - x0 + 8, int(box[3]) - y0 + 8)
         self.prev_box = getattr(self, "box", None)
         return True
 
 
+def render(argv):
+    """freefall-overlay --render EVENTS.jsonl OUT.png [--size WxH] [--background PNG] [--after S]
+
+    The overlay offscreen, on a clock of its own: each line of EVENTS is an
+    event as the client sends it, with "t" (seconds) for when it arrives. The
+    picture is taken S seconds (default 2) after the last event."""
+    args = {"--size": "1920x1200", "--background": None, "--after": "2"}
+    pos = []
+    it = iter(argv)
+    for a in it:
+        if a in args:
+            args[a] = next(it)
+        else:
+            pos.append(a)
+    events_path, out = pos
+    clock = [0.0]
+    time.monotonic = lambda: clock[0]
+    w, h = (int(v) for v in args["--size"].split("x"))
+    buddy = Buddy(None)
+    buddy.w, buddy.h = w, h
+    buddy.drawings = Drawings(buddy)
+    with open(events_path) as f:
+        events = sorted((json.loads(line) for line in f if line.strip()), key=lambda e: e.get("t", 0))
+
+    def run_to(t):
+        while clock[0] < t:
+            clock[0] = min(t, clock[0] + 1 / 60)
+            buddy.step(clock[0])
+            buddy.drawings.step(clock[0])
+
+    for ev in events:
+        run_to(float(ev.get("t", 0)))
+        buddy.event(ev)
+    run_to(clock[0] + float(args["--after"]))
+    layer = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    buddy.draw(cairo.Context(layer), clock[0])
+    if args["--background"]:
+        pic = cairo.ImageSurface.create_from_png(args["--background"])
+    else:
+        pic = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(pic)
+    cr.set_source_surface(layer, 0, 0)
+    cr.paint()
+    pic.write_to_png(out)
+
+
 def main():
+    if sys.argv[1:2] == ["--render"]:
+        return render(sys.argv[2:])
     path = os.environ.get("FREEFALL_OVERLAY_SOCK") or os.path.join(os.environ["XDG_RUNTIME_DIR"], "freefall-overlay.sock")
     try:
         os.unlink(path)

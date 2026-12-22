@@ -399,7 +399,11 @@ mod linux {
                     })?),
                     _ => None,
                 };
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
+                // Fork (MYS-410): --listen in Guide opens the same remote
+                // session as Drive (input stays ElementsOnly), so the portal's
+                // restore token and AlwaysAllow match and no dialog shows.
+                let remote = mode == Mode::Drive || (fifo.is_some() && mode == Mode::Guide);
+                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), remote)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);

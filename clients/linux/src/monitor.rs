@@ -60,6 +60,9 @@ pub enum Signal {
     User(UserEvent),
     /// The stop shortcut: stop everything at once.
     Stop,
+    /// Fork (MYS-410): one Esc from a bound key (sway's bindsym): clears the
+    /// drawings, and a second Esc soon after stops everything.
+    Escape,
 }
 
 pub fn shortcut_activated(id: &str) -> Option<Signal> {
@@ -162,6 +165,7 @@ impl ChannelMonitor {
             match self.rx.try_recv() {
                 Ok(Signal::User(e)) => out.push(e),
                 Ok(Signal::Stop) => out.extend(stop_events(self.start.elapsed().as_secs_f64())),
+                Ok(Signal::Escape) => out.extend(stop_events(self.start.elapsed().as_secs_f64()).into_iter().take(1)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.dead {
