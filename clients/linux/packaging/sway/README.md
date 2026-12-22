@@ -85,9 +85,9 @@ included.
   with `EnvironmentFile=`. The config names only the variable; the key is never in git.
 - With on-device speech (`stt = "parakeet:v3"`) the brain refuses Live, as if your voice had to stay on this
   computer. `live_allowed = true` in `~/.config/freefall/config.toml` allows it. Push to talk stays on device.
-- Measured on the fixture screen (dry-run, `gemini-live-1`, with the Wi-Fi uplink full: 325 ms ping): you
-  start talking, and *Listening* shows after 1.8 s. The transcript comes 8.9 s after you stop. The first
-  click comes 13.7 s after you stop: about 9 s in Gemini and 5 s in the grounder. On a full uplink every
-  answer waits in the router's queue, so expect much less on a quiet line.
+- Measured on the fixture screen (dry-run, `gemini-live-1`, 3 runs, with the Wi-Fi uplink full of other
+  traffic: 240-330 ms ping). *Listening* shows 1.8-4 s after you start talking. The first click comes 13.7-25.6 s
+  after you stop: 9-18 s in Gemini (the transcript and the tool call), then 5-9 s in the grounder. On a full
+  uplink every request waits in the router's queue, so a quiet line should be much faster. That is not measured yet.
 
 Logs: `journalctl --user -fu freefall-client`, timings: `freefall replay ~/.local/state/freefall/runs`.
