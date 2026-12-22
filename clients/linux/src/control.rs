@@ -101,7 +101,9 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
     std::thread::Builder::new()
         .name("freefall-mic".into())
         .spawn(move || {
-            if let Err(e) = record(mic_state, mic_controls, live) {
+            let ended = record(mic_state, mic_controls, live);
+            crate::speech::listening(false); // no talk goes on without a microphone
+            if let Err(e) = ended {
                 eprintln!("microphone: {e} (typed requests still work: echo 'text ...' > the control FIFO)");
             }
         })
@@ -113,6 +115,7 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                 let Ok(line) = line else { return };
                 match parse(&line) {
                     Some(Ctl::Stop) => {
+                        crate::speech::stop();
                         if !live {
                             state.store(CANCEL, Ordering::SeqCst);
                         }
@@ -130,7 +133,10 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                         }
                     }
                     Some(_) if live => {}
-                    Some(Ctl::TalkStart) => state.store(TALK, Ordering::SeqCst),
+                    Some(Ctl::TalkStart) => {
+                        crate::speech::stop();
+                        state.store(TALK, Ordering::SeqCst);
+                    }
                     Some(Ctl::TalkEnd) => {
                         let _ = state.compare_exchange(TALK, IDLE, Ordering::SeqCst, Ordering::SeqCst);
                     }
@@ -138,11 +144,13 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                         let next = if state.load(Ordering::SeqCst) == TALK {
                             IDLE
                         } else {
+                            crate::speech::stop();
                             TALK
                         };
                         state.store(next, Ordering::SeqCst);
                     }
                     Some(Ctl::Text(text)) => {
+                        crate::speech::stop();
                         if controls.send(Control::Text(text)).is_err() {
                             return;
                         }
@@ -227,7 +235,13 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
             let _ = state.compare_exchange(CANCEL, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
         let was_on = talk.on.is_some();
+        if !was_on && wanted == IDLE && crate::speech::speaking() {
+            // The room is the agent's own voice (--speak): keep none of it.
+            talk.forget();
+            continue;
+        }
         let out = talk.chunk(&buf[..n], wanted);
+        crate::speech::listening(talk.on.is_some());
         if let Some(o) = &overlay {
             match (was_on, talk.on.is_some()) {
                 (false, true) => {
@@ -316,6 +330,11 @@ impl Talk {
         } else {
             self.quiet_ms >= NO_SPEECH_MS
         }
+    }
+
+    /// Drop the pre-roll (it holds the agent's own voice).
+    pub fn forget(&mut self) {
+        self.preroll.clear();
     }
 
     fn too_long(&self) -> bool {
