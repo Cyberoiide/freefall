@@ -18,6 +18,7 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::protocol::brain::Speaker;
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -323,6 +324,9 @@ pub enum Control {
     /// Fork (MYS-407): the user's answer to the confirmation on screen,
     /// and when the key arrived.
     Confirm(bool, Instant),
+    /// Live mode on or off (fork, MYS-404): while on, the microphone streams
+    /// all the time to a realtime model that acts while the user talks.
+    Live(bool),
 }
 
 /// How often a `--listen` session sends a frame: the brain sees the screen
@@ -330,10 +334,12 @@ pub enum Control {
 pub const LISTEN_FRAME_EVERY: Duration = Duration::from_millis(200);
 
 /// Stay connected and take request after request: typed ones, push to talk
-/// and, with `live`, a realtime model that hears the microphone and acts
-/// while the user talks. Esc twice (or the stop key) stops what runs; the
-/// next request starts again. Ends only on an error or when `controls`
+/// and, with Live on, a realtime model that hears the microphone and acts
+/// while the user talks (`Control::Live` switches it; `live` only names
+/// the start). Esc twice (or the stop key) stops what runs, Live included;
+/// the next request starts again. Ends only on an error or when `controls`
 /// closes.
+#[allow(clippy::too_many_arguments)] // fork: one call site, the Linux --listen
 pub fn run_listen(
     client_name: &str,
     a: &Args,
@@ -345,6 +351,7 @@ pub fn run_listen(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     use std::sync::mpsc::TryRecvError;
+    let mut live = live;
 
     let mut cfg = ClientConfig::new(client_name);
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
@@ -393,8 +400,15 @@ pub fn run_listen(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err("the control channel closed".into()),
             };
-            // A stop lasts until the user asks for something new.
-            if c.stopped() && !matches!(control, Control::AudioEnd | Control::Confirm(..)) {
+            // A stop lasts until the user asks for something new. The stop
+            // ended Live on the brain: its stream asks for nothing, the Live
+            // key does.
+            let asks = match &control {
+                Control::AudioEnd | Control::Confirm(..) | Control::Live(false) => false,
+                Control::Audio(_) => !live,
+                Control::Text(_) | Control::Live(true) => true,
+            };
+            if c.stopped() && asks {
                 c.resume();
                 was_stopped = false;
                 output("resumed".into());
@@ -410,6 +424,9 @@ pub fn run_listen(
                     c.send_text(&text)?;
                 }
                 Control::Audio(pcm) => {
+                    if c.stopped() && live {
+                        continue; // Live ended with the stop: nobody hears this
+                    }
                     if !talking && !live {
                         talking = true;
                         output("talking...".into());
@@ -418,6 +435,17 @@ pub fn run_listen(
                 }
                 Control::Confirm(yes, at) => {
                     c.answer_confirm(yes, at)?;
+                }
+                Control::Live(on) if on == live => {}
+                Control::Live(on) => {
+                    live = on;
+                    talking = false;
+                    if on {
+                        c.live_start()?;
+                    } else {
+                        c.live_stop()?;
+                    }
+                    output(format!("live: {}", if on { "starting" } else { "stopping" }));
                 }
                 Control::AudioEnd => {
                     talking = false;
@@ -436,6 +464,15 @@ pub fn run_listen(
             match c.pump(wait)? {
                 Some(BrainEvent::TaskUpdated(t)) => output(format!("task {}: {}", t.state, t.title)),
                 Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+                Some(BrainEvent::LiveState(l)) => output(match (l.on, &l.error) {
+                    (true, _) => format!("live: {}", l.provider.as_deref().unwrap_or("on")),
+                    (false, Some(e)) => format!("live off: {e}"),
+                    (false, None) => "live off".into(),
+                }),
+                Some(BrainEvent::LiveTranscript(t)) if t.is_final == Some(true) => {
+                    let who = if t.role == Speaker::User { "you" } else { "agent" };
+                    output(format!("{who}: {}", t.text))
+                }
                 Some(_) => {}
                 None => break,
             }

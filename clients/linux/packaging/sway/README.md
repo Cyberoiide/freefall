@@ -9,7 +9,7 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
 - Before a risky step (send, delete, pay, a password) the companion shows the macOS confirm pill with a
   countdown (at most 10 s): **Super+Y** does it, **Super+Shift+N** or **Super+Escape** cancels it, and the
   countdown running out cancels it. A yes in the first 0.5 s, or right after the agent's own input, does not count.
-- `--live` streams the microphone all the time to a Live model (needs `GEMINI_API_KEY` or an OpenAI key).
+- **Super+Shift+Z** switches Live mode on and off (below). `--live` starts the client with Live on.
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
   installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
 - `freefall-overlay` draws the macOS companion (the drop, its states, flight, trail, ripple, pill and speech
@@ -67,5 +67,27 @@ systemctl --user restart freefall-client
 
 Without the relay, `freefall-client` logs `takeover: no input relay at /run/freefall-input.sock` once and only
 Super+Escape stops the agent. Relay logs: `journalctl -u freefall-input` (device names only).
+
+## Live mode (MYS-404)
+
+Live mode is OpenAI Skydive's trick: a realtime model hears you and watches the screen, and it acts while you
+are still talking. There is no end of talk to wait for. Press **Super+Shift+Z** (`echo live` into the FIFO) to
+switch it on. The companion shows *Live*, a bubble with what you say and one with what it answers. Press it
+again to switch Live off; push to talk (Super+Z) then works as before. Super+Escape stops everything, Live
+included.
+
+- While Live is on, the microphone and the screen go to the Live model, `live_provider` (default
+  `gemini-live:gemini-live-1`, Google). The brain sends only speech, with 0.3 s before it and 1 s after it,
+  and frames at most 768 px wide (one a second while you talk, one every 3 s otherwise). Targets are found
+  on the full frame by the grounder (`gemini-computer-use:gemini-3.5-flash-lite`, the same key).
+- The key: a free one from Google AI Studio (aistudio.google.com/apikey) goes in
+  `~/.local/state/freefall/secrets.env` as `GEMINI_API_KEY=...`, mode 600. `freefall-brain.service` reads it
+  with `EnvironmentFile=`. The config names only the variable; the key is never in git.
+- With on-device speech (`stt = "parakeet:v3"`) the brain refuses Live, as if your voice had to stay on this
+  computer. `live_allowed = true` in `~/.config/freefall/config.toml` allows it. Push to talk stays on device.
+- Measured on the fixture screen (dry-run, `gemini-live-1`, with the Wi-Fi uplink full: 325 ms ping): you
+  start talking, and *Listening* shows after 1.8 s. The transcript comes 8.9 s after you stop. The first
+  click comes 13.7 s after you stop: about 9 s in Gemini and 5 s in the grounder. On a full uplink every
+  answer waits in the router's queue, so expect much less on a quiet line.
 
 Logs: `journalctl --user -fu freefall-client`, timings: `freefall replay ~/.local/state/freefall/runs`.

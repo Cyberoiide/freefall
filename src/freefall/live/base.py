@@ -116,3 +116,56 @@ def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
         s1 = a[j + 1] if j + 1 < n else s0
         out[i] = int(s0 + (s1 - s0) * f)
     return out.tobytes()
+
+
+def dbfs(pcm: bytes) -> float:
+    """Level of PCM16LE in dB below full scale (-100 for silence)."""
+    import array
+    import math
+
+    a = array.array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    if not a:
+        return -100.0
+    rms = math.sqrt(sum(x * x for x in a) / len(a))
+    return 20 * math.log10(max(rms, 1.0) / 32768)
+
+
+class SpeechGate:
+    """Fork (MYS-404): which microphone audio goes up to the model. Speech
+    only, with `LEAD_S` from before it and `TAIL_S` after it; the rest is
+    held back. On a slow uplink a nonstop 16 kHz stream (~43 KB/s as JSON)
+    queued up and delayed answers by tens of seconds, and silence is billed
+    as audio too. Speech is `ABOVE_DB` over the room's level, which follows
+    quiet fast and loud slowly (a fan, a laptop mic's hiss)."""
+
+    LEAD_S, TAIL_S, ABOVE_DB = 0.3, 1.0, 10.0
+
+    def __init__(self, rate: int):
+        self.bps = rate * 2
+        self.floor: float | None = None
+        self.lead = bytearray()
+        self.quiet: int | None = None  # bytes of quiet since the last speech; None: no speech
+
+    def feed(self, pcm: bytes) -> tuple[bytes, bool]:
+        """Audio to send now, and whether the utterance just ended (send
+        audioStreamEnd after it)."""
+        db = dbfs(pcm)
+        if self.floor is None:
+            self.floor = min(db, -35.0)
+        loud = db > self.floor + self.ABOVE_DB
+        self.floor += (0.3 if db < self.floor else 0.002) * (db - self.floor)
+        if loud:
+            out = bytes(self.lead) + pcm if self.quiet is None else pcm
+            self.lead.clear()
+            self.quiet = 0
+            return out, False
+        if self.quiet is not None:
+            self.quiet += len(pcm)
+            if self.quiet >= self.TAIL_S * self.bps:
+                self.quiet = None
+                return pcm, True
+            return pcm, False
+        self.lead += pcm
+        del self.lead[: max(0, len(self.lead) - int(self.LEAD_S * self.bps)) & ~1]
+        return b"", False
