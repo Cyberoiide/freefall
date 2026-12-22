@@ -10,7 +10,12 @@ Events come from freefall-linux --listen as JSON datagrams on
 $XDG_RUNTIME_DIR/freefall-overlay.sock:
   talk {on}, level {db}, task {state,title}, label {label}, say {text},
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
-  scroll, open {target}, stopped.
+  scroll, open {target}, stopped, confirm {id,summary,seconds},
+  confirm-done {id,approved}.
+
+A confirmation shows the Mac's confirm pill (BuddyViews.ConfirmPill) in
+place of the state pill. The overlay takes no clicks: the user answers with
+the confirm keys (freefall.sway), and the client decides yes, no and time-out.
 
 Wayland gives no global pointer position, so where the Mac companion follows
 the pointer, this one rests where the agent last put the pointer, and at a
@@ -45,6 +50,8 @@ CUTAWAY = hexc("FF5577")
 LANDED = hexc("38C98B")
 INK, INK2 = hexc("F3F4F7"), hexc("A4A9B5")
 HAIRLINE = (1, 1, 1, 0.09)
+HAIRLINE_STRONG = (1, 1, 1, 0.16)
+MONO = os.environ.get("FREEFALL_OVERLAY_MONO", "JetBrains Mono, DejaVu Sans Mono, monospace")
 TINT = hexc("1E2028", 0.78)
 SOLID = hexc("1D1F26")
 SURFACE = SOLID if os.environ.get("FREEFALL_SOLID") == "1" else TINT
@@ -124,9 +131,9 @@ def surface(cr, path_fn):
     cr.stroke()
 
 
-def layout(cr, text, px, weight=Pango.Weight.NORMAL, width=None, lines=None):
+def layout(cr, text, px, weight=Pango.Weight.NORMAL, width=None, lines=None, font=None):
     lay = PangoCairo.create_layout(cr)
-    fd = Pango.FontDescription.from_string(FONT)
+    fd = Pango.FontDescription.from_string(font or FONT)
     fd.set_absolute_size(px * Pango.SCALE)
     fd.set_weight(weight)
     lay.set_font_description(fd)
@@ -195,6 +202,7 @@ class Buddy:
         self.burst = None
         self.shake = None
         self.bubble = None
+        self.confirm = None
         self.last = time.monotonic()
         self.dirty = None
 
@@ -262,6 +270,14 @@ class Buddy:
             self.set_state("working", "Scrolling")
         elif kind == "open":
             self.set_state("working", short("Opening %s" % ev.get("target", ""), 28))
+        elif kind == "confirm":
+            self.set_state("waiting")
+            total = max(0.0, float(ev.get("seconds", 10)))
+            self.confirm = {"id": ev.get("id"), "summary": " ".join(str(ev.get("summary", "")).split()),
+                            "total": total, "start": time.monotonic()}
+        elif kind == "confirm-done":
+            if self.confirm and self.confirm["id"] == ev.get("id"):
+                self.confirm = None
 
     # ------------------------------------------------------------ the frame
     def step(self, now):
@@ -292,6 +308,9 @@ class Buddy:
             ay = K * (ty - self.tip[1]) - DAMP * self.v[1]
             self.v = (self.v[0] + ax * dt, self.v[1] + ay * dt)
             self.tip = (self.tip[0] + self.v[0] * dt, self.tip[1] + self.v[1] * dt)
+        c = self.confirm
+        if c and now > c["start"] + c["total"] + 3:
+            self.confirm = None  # its confirm-done was lost
         self.ripples = [r for r in self.ripples if now - r[0] < 0.6]
         if self.burst and now - self.burst > 0.7:
             self.burst = None
@@ -339,9 +358,11 @@ class Buddy:
         self.draw_body(cr, now)
         grow(tx - 60, ty - 60, tx + 90, ty + 90)
         cx, cy = tx + 13, ty + 13
-        if self.state != "idle" and self.text:
+        if self.confirm:
+            grow(*self.draw_confirm(cr, now, cx, cy + 37))
+        elif self.state != "idle" and self.text:
             grow(*self.draw_pill(cr, now, cx, cy + 37))
-        if self.bubble:
+        if self.bubble and not self.confirm:  # nothing covers the question
             grow(*self.draw_bubble(cr, now, cx, cy))
         return box
 
@@ -470,6 +491,76 @@ class Buddy:
         rounded(cr, bx - 3.5, my - 3.5, 7, 7, 1.5)
         cr.set_source_rgba(*INK)
         cr.fill()
+        return (x - 20, y - 10, x + w + 20, y + h + 24)
+
+    def draw_confirm(self, cr, now, mx, my):
+        """BuddyViews.ConfirmPill: countdown ring, summary, "in N s", Cancel, Now."""
+        c = self.confirm
+        remaining = max(0.0, c["total"] - (now - c["start"]))
+        secs = math.ceil(remaining)
+        num, nw, nh = layout(cr, str(secs), 11, Pango.Weight.SEMIBOLD, font=MONO)
+        inn, iw, ih = layout(cr, "in %d s" % secs, 12)
+        can, cw, chh = layout(cr, "Cancel", 12, Pango.Weight.SEMIBOLD)
+        nowl, ow, oh = layout(cr, "Now", 12, Pango.Weight.SEMIBOLD)
+        ring, gap, pad = 22, 8, 6
+        # Width fixed by the widest "in N s" of this countdown, so the pill
+        # does not shrink every second (SwiftUI: monospaced digits).
+        iw = max(iw, layout(cr, "in %d s" % math.ceil(c["total"]), 12)[1])
+        rest = pad + ring + gap + gap + iw + gap + 0.5 + gap + (cw + 18) + gap + (ow + 18) + pad
+        # One line as on the Mac when it fits; else wrapped, never cut: the
+        # user approves what this says (up to 6 lines, then ellipsized).
+        room = max(200, self.w - 32 - rest)
+        summ, sw, sh = layout(cr, c["summary"] or "Continue", 12, Pango.Weight.SEMIBOLD, width=room, lines=6)
+        sw = min(sw, room)
+        h = max(34, sh + 12)
+        w = rest + sw
+        my += (h - 34) / 2  # a taller pill grows down, away from the body
+        # Centred under the body, kept on screen (the dock is near the edge).
+        x = min(max(16, mx - w / 2), self.w - 16 - w)
+        y = min(max(16, my - h / 2), self.h - 16 - h)
+        my = y + h / 2
+        surface(cr, lambda: rounded(cr, x, y, w, h, 17))
+        # The ring: track, then what is left, from 12 o'clock clockwise.
+        rx, ry = x + pad + ring / 2, my
+        cr.new_path()
+        cr.arc(rx, ry, ring / 2, 0, 2 * math.pi)
+        cr.set_source_rgba(*INK[:3], 0.12)
+        cr.set_line_width(2.2)
+        cr.stroke()
+        frac = remaining / c["total"] if c["total"] > 0 else 0
+        if frac > 0:
+            cr.new_path()
+            cr.arc(rx, ry, ring / 2, -math.pi / 2, -math.pi / 2 + 2 * math.pi * frac)
+            cr.set_source_rgba(*HOLD)
+            cr.set_line_width(2.2)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.stroke()
+            cr.set_line_cap(cairo.LINE_CAP_BUTT)
+        cr.move_to(rx - nw / 2, ry - nh / 2)
+        cr.set_source_rgba(*INK)
+        PangoCairo.show_layout(cr, num)
+        tx = x + pad + ring + gap
+        cr.move_to(tx, my - sh / 2)
+        PangoCairo.show_layout(cr, summ)
+        tx += sw + gap
+        cr.move_to(tx, my - ih / 2)
+        cr.set_source_rgba(*INK2)
+        PangoCairo.show_layout(cr, inn)
+        tx += iw + gap
+        cr.rectangle(tx, my - 9, 0.5, 18)
+        cr.set_source_rgba(*HAIRLINE_STRONG)
+        cr.fill()
+        tx += 0.5 + gap
+        rounded(cr, tx, my - 11, cw + 18, 22, 11)
+        cr.set_source_rgba(*INK[:3], 0.07)
+        cr.fill()
+        cr.move_to(tx + 9, my - chh / 2)
+        cr.set_source_rgba(*INK)
+        PangoCairo.show_layout(cr, can)
+        tx += cw + 18 + gap
+        cr.move_to(tx + 9, my - oh / 2)
+        cr.set_source_rgba(*CANOPY)
+        PangoCairo.show_layout(cr, nowl)
         return (x - 20, y - 10, x + w + 20, y + h + 24)
 
     def draw_bubble(self, cr, now, cx, cy):

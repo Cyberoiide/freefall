@@ -6,6 +6,12 @@
 # combo early, which cut talks to their first word.
 bindsym --no-repeat $mod+z exec timeout 1 sh -c 'echo talk > "$XDG_RUNTIME_DIR/freefall.ctl"'
 bindsym $mod+Escape exec timeout 1 sh -c 'echo stop > "$XDG_RUNTIME_DIR/freefall.ctl"'
+# Before a risky step (send, delete, pay, a password) the companion asks
+# with a countdown: Super+Y does it, Super+Shift+N cancels it (Super+N
+# opens the file manager here), and the countdown running out cancels it too.
+# Super+Escape cancels it as well, and stops the task.
+bindsym --no-repeat $mod+y exec timeout 1 sh -c 'echo confirm-yes > "$XDG_RUNTIME_DIR/freefall.ctl"'
+bindsym --no-repeat $mod+Shift+n exec timeout 1 sh -c 'echo confirm-no > "$XDG_RUNTIME_DIR/freefall.ctl"'
 # Start the client once sway has exported WAYLAND_DISPLAY to systemd (sway
 # here never reaches graphical-session.target).
 exec sh -c 'sleep 3; systemctl --user start freefall-overlay.service freefall-client.service'

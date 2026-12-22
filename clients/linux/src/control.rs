@@ -7,7 +7,8 @@
 //!
 //! - `talk-start` / `talk-end`: push to talk (bind the press and the release)
 //! - `talk`: push to talk as a toggle (one key, press to start and to end)
-//! - `stop`: stop everything, as Esc twice
+//! - `stop`: stop everything, as Esc twice (and answer a confirmation no)
+//! - `confirm-yes` / `confirm-no`: answer the confirmation on screen
 //! - `text REQUEST`: a typed request
 //!
 //! The microphone (`pw-record`, PCM16 24 kHz mono) records while the client
@@ -60,6 +61,8 @@ pub enum Ctl {
     TalkEnd,
     TalkToggle,
     Stop,
+    ConfirmYes,
+    ConfirmNo,
     Text(String),
 }
 
@@ -71,6 +74,8 @@ pub fn parse(line: &str) -> Option<Ctl> {
         "talk-end" => Some(Ctl::TalkEnd),
         "talk" => Some(Ctl::TalkToggle),
         "stop" => Some(Ctl::Stop),
+        "confirm-yes" => Some(Ctl::ConfirmYes),
+        "confirm-no" => Some(Ctl::ConfirmNo),
         "text" if !rest.trim().is_empty() => Some(Ctl::Text(rest.trim().to_string())),
         _ => None,
     }
@@ -112,6 +117,15 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                             state.store(CANCEL, Ordering::SeqCst);
                         }
                         if stop.send(Signal::Stop).is_err() {
+                            return;
+                        }
+                    }
+                    // Live mode asks too: these work in both.
+                    Some(c @ (Ctl::ConfirmYes | Ctl::ConfirmNo)) => {
+                        if controls
+                            .send(Control::Confirm(c == Ctl::ConfirmYes, Instant::now()))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -216,9 +230,15 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         let out = talk.chunk(&buf[..n], wanted);
         if let Some(o) = &overlay {
             match (was_on, talk.on.is_some()) {
-                (false, true) => o.send(&serde_json::json!({ "ev": "talk", "on": true })),
-                (true, false) => o.send(&serde_json::json!({ "ev": "talk", "on": false })),
-                (true, true) => o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) })),
+                (false, true) => {
+                    o.send(&serde_json::json!({ "ev": "talk", "on": true }));
+                }
+                (true, false) => {
+                    o.send(&serde_json::json!({ "ev": "talk", "on": false }));
+                }
+                (true, true) => {
+                    o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) }));
+                }
                 _ => {}
             }
         }
@@ -351,6 +371,8 @@ mod tests {
         assert_eq!(parse(" talk-end "), Some(Ctl::TalkEnd));
         assert_eq!(parse("talk"), Some(Ctl::TalkToggle));
         assert_eq!(parse("stop"), Some(Ctl::Stop));
+        assert_eq!(parse("confirm-yes"), Some(Ctl::ConfirmYes));
+        assert_eq!(parse("confirm-no\n"), Some(Ctl::ConfirmNo));
         assert_eq!(parse("text open firefox"), Some(Ctl::Text("open firefox".into())));
         assert_eq!(parse("text   "), None);
         assert_eq!(parse("rm -rf"), None);
