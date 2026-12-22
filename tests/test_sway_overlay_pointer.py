@@ -51,6 +51,21 @@ def test_the_companion_springs_to_the_pointer_but_not_while_working():
     assert abs(b.tip[0] - (900 + o.REST[0])) < 1 and abs(b.tip[1] - (100 + o.REST[1])) < 1
 
 
+def test_a_flight_keeps_where_the_pointer_really_is():
+    # A drag: the flight goes to its start, the pointer ends elsewhere.
+    o = load()
+    b = o.Buddy(None)
+    b.w, b.h = 1920, 1200
+    t = settle(b, b.last, 0.1)
+    b.event({"ev": "click", "x": 300, "y": 300})
+    b.event({"ev": "pointer", "x": 800, "y": 700})
+    t = settle(b, t, 3.0)
+    assert b.flight is None and b.tip == (300.0, 300.0), "rests at the target while working"
+    b.set_state("idle")
+    settle(b, t)
+    assert abs(b.tip[0] - (800 + o.REST[0])) < 1 and abs(b.tip[1] - (700 + o.REST[1])) < 1
+
+
 def test_without_pointer_events_it_still_docks():
     o = load()
     b = o.Buddy(None)

@@ -39,7 +39,8 @@ included), but a small system service that reads them and passes on almost nothi
 - It writes only `move N dx dy`, `down`, `key`, `esc`, `scroll` (and `dev N id` per device) to
   `/run/freefall-input.sock`, which only your user can open. No key code leaves it, and nothing logs one.
 - The agent's own input never shows up: the luminous portal injects through sway's virtual pointer and keyboard,
-  which have no device node. uinput devices (ydotool, other portals; bus 6, `/devices/virtual`) are skipped.
+  which have no device node. uinput devices (ydotool, other portals; bus 6, `/devices/virtual/input`) are skipped.
+  So a key remapper that works through uinput (keyd, kanata) hides its keyboard from takeover.
 - The pointer position is an estimate: the relay's motion scaled by your libinput speed (`swaymsg -t get_inputs`),
   clamped to the outputs, and reset to where the agent moved it on every agent move. The overlay gets
   `pointer {x, y}` at most 30 times a second and springs to pointer + (24, 20), except while working or waiting.

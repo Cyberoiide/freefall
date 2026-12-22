@@ -401,8 +401,12 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                // Your mouse and keys take over, through the input relay.
-                crate::takeover::start(tx.clone());
+                // Your mouse and keys take over, through the input relay. Only
+                // with --listen: this thread's sender would hide a dead stop
+                // shortcut (ChannelMonitor reads "no sender left" as a stop).
+                if fifo.is_some() {
+                    crate::takeover::start(tx.clone());
+                }
                 // No bound stop shortcut means no monitor: acting modes are refused.
                 // No bound stop shortcut means no monitor: acting modes are
                 // refused, unless --listen's stop key (sway's bindsym) is there.

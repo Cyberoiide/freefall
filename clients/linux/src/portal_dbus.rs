@@ -488,16 +488,19 @@ impl Input for RemoteInput {
         let origin = s.stream.position.unwrap_or([0, 0]);
         for op in input::ops(events)? {
             match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
+                Op::Motion { x, y } => {
+                    s.notify(
+                        "NotifyPointerMotionAbsolute",
+                        &(
+                            &handle,
+                            Options::new(),
+                            s.stream.node,
+                            x - origin[0] as f64,
+                            y - origin[1] as f64,
+                        ),
+                    )?;
+                    crate::takeover::anchor(x, y);
+                }
                 Op::Button { button, press } => s.notify(
                     "NotifyPointerButton",
                     &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),

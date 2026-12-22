@@ -13,7 +13,8 @@
 //! The agent's own input never shows up there: the RemoteDesktop portal
 //! (luminous) injects through wlroots' virtual pointer and keyboard, which
 //! live inside sway and have no device node. uinput devices (ydotool, other
-//! portals) do, under `/devices/virtual`: the relay skips them ([`watched`]).
+//! portals) do, under `/devices/virtual/input`: the relay skips them
+//! ([`watched`]).
 //!
 //! The pointer is dead-reckoned from relative motion ([`Pointer`]): scaled
 //! per device from sway's libinput settings, clamped to the outputs, and put
@@ -173,10 +174,12 @@ const BUS_VIRTUAL: u16 = 0x06;
 
 /// The agent-input filter. Only physical devices count as the user: uinput
 /// devices (a portal or tool that injects through the kernel) sit under
-/// `/devices/virtual` on the virtual bus. The luminous portal the fork uses
-/// injects inside sway and never appears here at all.
+/// `/devices/virtual/input` or on the virtual bus. Not all of
+/// `/devices/virtual`: real Bluetooth mice and keyboards are under its
+/// `misc/uhid`. The luminous portal the fork uses injects inside sway and
+/// never appears here at all.
 pub fn watched(d: &Device) -> bool {
-    d.bus != BUS_VIRTUAL && !d.sysfs.starts_with("/devices/virtual/")
+    d.bus != BUS_VIRTUAL && !d.sysfs.starts_with("/devices/virtual/input/")
 }
 
 // ------------------------------------------------------------ events
@@ -210,7 +213,8 @@ pub struct Mapper {
     rel: (f64, f64),
     scroll: bool,
     touch: bool,
-    fingers: bool,
+    /// The `BTN_TOOL_*TAP` that is down (two or more fingers), else 0.
+    fingers: u16,
     abs: [Option<i32>; 2],
     last: [Option<i32>; 2],
 }
@@ -225,7 +229,7 @@ impl Mapper {
             rel: (0.0, 0.0),
             scroll: false,
             touch: false,
-            fingers: false,
+            fingers: 0,
             abs: [None; 2],
             last: [None; 2],
         }
@@ -235,11 +239,22 @@ impl Mapper {
         match typ {
             EV_KEY if code == BTN_TOUCH => {
                 self.touch = value != 0;
+                self.last = [None; 2]; // a new touch starts from where the finger lands
                 if value == 1 {
                     out.push(Wire::Down);
                 }
             }
-            EV_KEY if BTN_TOOL_MULTI.contains(&code) => self.fingers = value != 0,
+            EV_KEY if BTN_TOOL_MULTI.contains(&code) => {
+                // From three fingers to two, the kernel says "double down"
+                // before "triple up": only the tool that is down clears itself.
+                if value != 0 {
+                    self.fingers = code;
+                } else if self.fingers == code {
+                    self.fingers = 0;
+                }
+                // ABS_X / ABS_Y may now follow another finger: no jump.
+                self.last = [None; 2];
+            }
             EV_KEY if value != 1 => {} // release or autorepeat
             EV_KEY if BTN_MOUSE.contains(&code) => out.push(Wire::Down),
             EV_KEY if BTN_ALL.contains(&code) => {}
@@ -270,12 +285,10 @@ impl Mapper {
                     self.last[i] = self.abs[i];
                 }
             }
-        } else {
-            self.last = [None; 2]; // a new touch starts from where the finger lands
         }
         self.abs = [None; 2];
         if self.rel != (0.0, 0.0) {
-            if self.fingers {
+            if self.fingers != 0 {
                 self.scroll = true; // two fingers on a touchpad scroll
             } else {
                 out.push(Wire::Move {
@@ -339,14 +352,7 @@ impl Pointer {
         self.put(self.x + dx * g, self.y + dy * g);
     }
 
-    /// The agent put the pointer here: the real one is here too. Counts as
-    /// sent, the overlay already flies there.
-    pub fn anchor(&mut self, x: f64, y: f64, now: Instant) {
-        self.put(x, y);
-        self.sent = Some((now, (self.x, self.y)));
-    }
-
-    fn put(&mut self, x: f64, y: f64) {
+    pub fn put(&mut self, x: f64, y: f64) {
         let [x0, y0, x1, y1] = self.bounds;
         self.x = x.clamp(x0, (x1 - 1.0).max(x0));
         self.y = y.clamp(y0, (y1 - 1.0).max(y0));
@@ -404,13 +410,13 @@ pub fn bounds(outputs_json: &str) -> Option<[f64; 4]> {
 
 static POINTER: std::sync::OnceLock<std::sync::Mutex<Pointer>> = std::sync::OnceLock::new();
 
-/// The agent moved the pointer (the overlay's `move` / `click` events): put
-/// the estimate there. Nothing happens before the monitor started.
+/// The agent's input moved the real pointer here: put the estimate there.
+/// Nothing happens before the monitor started.
 pub fn anchor(x: f64, y: f64) {
     if let Some(p) = POINTER.get()
         && let Ok(mut p) = p.lock()
     {
-        p.anchor(x, y, Instant::now());
+        p.put(x, y);
     }
 }
 
@@ -529,26 +535,14 @@ mod linux {
         }
     }
 
-    /// The listening socket: from systemd (`LISTEN_FDS`), or `--socket PATH`.
+    /// The listening socket, from systemd (`LISTEN_FDS`).
     fn listener() -> Result<UnixListener, String> {
-        let mut args = std::env::args().skip(1);
-        if let Some(a) = args.next() {
-            let path = match (a.as_str(), args.next()) {
-                ("--socket", Some(p)) => p,
-                _ => return Err("usage: freefall-input-relay [--socket PATH]".into()),
-            };
-            let _ = std::fs::remove_file(&path);
-            let l = UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?;
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            return Ok(l);
-        }
         let ours = std::env::var("LISTEN_PID").ok() == Some(std::process::id().to_string());
         if ours && std::env::var("LISTEN_FDS").ok().as_deref() == Some("1") {
             // SAFETY: systemd passed exactly one listening socket as fd 3.
             return Ok(unsafe { UnixListener::from_raw_fd(3) });
         }
-        Err("no socket: run from freefall-input.socket, or pass --socket PATH".into())
+        Err("no socket: systemd starts this from freefall-input.socket".into())
     }
 
     /// The touchpad's resolution on ABS_X and ABS_Y (EVIOCGABS).
@@ -566,7 +560,12 @@ mod linux {
 
     fn watch(d: Device, clients: Clients, watched: Watched) {
         let path = format!("/dev/input/event{}", d.n);
-        let mut f = match std::fs::File::open(&path) {
+        // A device just plugged in is root's until udev gives it to `input`.
+        let open = || std::fs::File::open(&path);
+        let mut f = match open().or_else(|_| {
+            std::thread::sleep(Duration::from_secs(1));
+            open()
+        }) {
             Ok(f) => f,
             Err(err) => {
                 // Stays in `watched` (empty): tried again only once it comes back.
@@ -644,13 +643,14 @@ mod linux {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
             let _ = s.set_nonblocking(true);
+            // Locked until the client is in: a `dev` line sent meanwhile waits
+            // for it instead of getting lost.
+            let Ok(mut c) = clients.lock() else { continue };
             let known: String = watched
                 .lock()
                 .map(|w| w.values().cloned().collect())
                 .unwrap_or_default();
-            if s.write_all(known.as_bytes()).is_ok()
-                && let Ok(mut c) = clients.lock()
-            {
+            if s.write_all(known.as_bytes()).is_ok() {
                 c.push(s);
             }
         }
@@ -684,6 +684,11 @@ N: Name=\"remote desktop pointer\"
 S: Sysfs=/devices/virtual/input/input31
 H: Handlers=mouse4 event21
 
+I: Bus=0005 Vendor=046d Product=b023 Version=0015
+N: Name=\"MX Master 3 Mouse\"
+S: Sysfs=/devices/virtual/misc/uhid/0005:046D:B023.0007/input/input32
+H: Handlers=mouse5 event22
+
 I: Bus=0019 Vendor=0000 Product=0005 Version=0000
 N: Name=\"Lid Switch\"
 S: Sysfs=/devices/LNXSYSTM:00/LNXSYBUS:00/PNP0C0D:00/input/input0
@@ -693,15 +698,15 @@ H: Handlers=event0
     #[test]
     fn devices_parse_and_the_agents_virtual_ones_are_skipped() {
         let all = devices(PROC);
-        assert_eq!(all.iter().map(|d| d.n).collect::<Vec<_>>(), [3, 7, 20, 21, 0]);
+        assert_eq!(all.iter().map(|d| d.n).collect::<Vec<_>>(), [3, 7, 20, 21, 22, 0]);
         assert_eq!(all[0].sway_id(), "1:1:AT_Translated_Set_2_keyboard");
         // The identifier sway prints in get_inputs for the Dell's touchpad.
         assert_eq!(all[1].sway_id(), "1267:13101:VEN_04F3:00_04F3:332D_Touchpad");
         let kept: Vec<u32> = all.iter().filter(|d| watched(d)).map(|d| d.n).collect();
         assert_eq!(
             kept,
-            [3, 7, 0],
-            "uinput devices (bus 6 or /devices/virtual) are the agent's"
+            [3, 7, 22, 0],
+            "uinput devices are the agent's; a Bluetooth mouse (uhid) is yours"
         );
     }
 
@@ -802,6 +807,8 @@ H: Handlers=event0
                 (EV_KEY, 0x14d, 1),
                 (EV_ABS, ABS_Y, 200),
                 SYN,
+                (EV_ABS, ABS_Y, 210),
+                SYN,
             ],
         );
         assert_eq!(
@@ -830,6 +837,31 @@ H: Handlers=event0
                 &[(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_X, 1), SYN, (EV_ABS, ABS_X, 9), SYN]
             ) == [Wire::Down]
         );
+    }
+
+    #[test]
+    fn lifting_one_of_several_fingers_never_moves_the_pointer() {
+        const DOUBLE: u16 = 0x14d;
+        const TRIPLE: u16 = 0x14e;
+        let mut m = Mapper::new(7, Some((10, 10)));
+        run(
+            &mut m,
+            &[
+                (EV_KEY, BTN_TOUCH, 1),
+                (EV_KEY, TRIPLE, 1),
+                (EV_ABS, ABS_X, 100),
+                (EV_ABS, ABS_Y, 100),
+                SYN,
+            ],
+        );
+        // Three to two: still a scroll, though "triple up" comes last.
+        run(&mut m, &[(EV_KEY, DOUBLE, 1), (EV_KEY, TRIPLE, 0), SYN]);
+        run(&mut m, &[(EV_ABS, ABS_Y, 110), SYN]);
+        assert_eq!(run(&mut m, &[(EV_ABS, ABS_Y, 120), SYN]), [Wire::Scroll]);
+        // The first finger lifts: ABS_X jumps to the other one, 40 mm away.
+        assert_eq!(run(&mut m, &[(EV_KEY, DOUBLE, 0), (EV_ABS, ABS_X, 500), SYN]), []);
+        let out = run(&mut m, &[(EV_ABS, ABS_X, 510), SYN]);
+        assert!(matches!(out[..], [Wire::Move { dx, .. }] if dx < 40.0), "{out:?}");
     }
 
     #[test]
@@ -922,8 +954,8 @@ H: Handlers=event0
         assert_eq!(p.due(t0 + Duration::from_millis(10)), None, "too soon");
         assert_eq!(p.due(t0 + POINTER_EVERY), Some((1909.0, 1199.0)));
         assert_eq!(p.due(t0 + POINTER_EVERY * 3), None, "unchanged");
-        p.anchor(400.0, 300.0, t0 + POINTER_EVERY * 4);
+        p.put(400.0, 300.0); // the agent moved it
         assert_eq!((p.x, p.y), (400.0, 300.0));
-        assert_eq!(p.due(t0 + POINTER_EVERY * 9), None, "the agent's move is not sent back");
+        assert_eq!(p.due(t0 + POINTER_EVERY * 4), Some((400.0, 300.0)));
     }
 }

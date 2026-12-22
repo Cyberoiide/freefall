@@ -307,7 +307,8 @@ class Buddy:
                     self.ripples.append((now, t))
                 self.flight = None
                 self.tip, self.v = t, (0.0, 0.0)
-                self.pointer = (t[0] - REST[0], t[1] - REST[1])
+                if not self.live:
+                    self.pointer = (t[0] - REST[0], t[1] - REST[1])
         elif self.state not in ("working", "waiting"):
             tx, ty = self.pointer[0] + REST[0], self.pointer[1] + REST[1]
             ax = K * (tx - self.tip[0]) - DAMP * self.v[0]
