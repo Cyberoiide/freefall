@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Talk, it clicks (the --listen client on sway)
+Exec=@BIN@ --listen --mode drive --yes
+Icon=freefall
+Terminal=false
+NoDisplay=true
+Categories=Utility;

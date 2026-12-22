@@ -166,7 +166,9 @@ fn format_pod(linear: bool) -> Result<Vec<u8>, String> {
             Fraction,
             spa::utils::Fraction { num: 5, denom: 1 },
             spa::utils::Fraction { num: 0, denom: 1 },
-            spa::utils::Fraction { num: 30, denom: 1 }
+            // Fork: up to 240, so a portal that only offers 60 fps
+            // (xdg-desktop-portal-luminous on sway) still negotiates.
+            spa::utils::Fraction { num: 240, denom: 1 }
         ),
     ];
     if linear {
@@ -205,7 +207,14 @@ struct Negotiated {
     /// The format carries the linear modifier, so a DMA-BUF buffer is rows
     /// of pixels. A DMA-BUF under any other format is not read.
     linear: bool,
+    /// When the last frame was copied (fork): a portal may push 60 fps.
+    last: Option<std::time::Instant>,
 }
+
+/// Fork: at most this often is a frame copied out of PipeWire.
+const COPY_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+/// `SPA_DATA_FLAG_READABLE`: PipeWire mapped the buffer readable.
+const DATA_FLAG_READABLE: u32 = 1 << 0;
 
 impl PipeWireFrames {
     pub fn start(fd: zbus::zvariant::OwnedFd, portal_stream: &Stream) -> Result<PipeWireFrames, String> {
@@ -274,6 +283,7 @@ impl PipeWireFrames {
                         format: None,
                         size: [0, 0],
                         linear: false,
+                        last: None,
                     })
                     .state_changed(move |_, _, _, new| {
                         // Format negotiation failing ("no more input formats",
@@ -299,6 +309,9 @@ impl PipeWireFrames {
                         let Some(mut buffer) = stream.dequeue_buffer() else {
                             return;
                         };
+                        if n.last.is_some_and(|t| t.elapsed() < COPY_EVERY) {
+                            return;
+                        }
                         let datas = buffer.datas_mut();
                         let Some(d) = datas.first_mut() else { return };
                         let (offset, size, stride) = {
@@ -311,7 +324,17 @@ impl PipeWireFrames {
                         }
                         let stride = if stride > 0 { stride as usize } else { w as usize * 4 };
                         let needed = stride * (h as usize - 1) + w as usize * 4;
-                        let data = if let Some(bytes) = d.data() {
+                        // A memfd the portal did not flag readable (luminous) is
+                        // mapped with no access: read it through its fd instead.
+                        let memfd = d.type_() == spa::buffer::DataType::MemFd;
+                        let readable = d.as_raw().flags & DATA_FLAG_READABLE != 0;
+                        let data = if memfd && !readable {
+                            let max = d.as_raw().maxsize as usize;
+                            let Some(bytes) = read_dmabuf(d.fd(), offset, needed, max) else {
+                                return;
+                            };
+                            bytes
+                        } else if let Some(bytes) = d.data() {
                             let end = offset.saturating_add(size).min(bytes.len());
                             if end <= offset || end - offset < needed {
                                 return;
@@ -333,6 +356,7 @@ impl PipeWireFrames {
                             format,
                             data,
                         };
+                        n.last = Some(std::time::Instant::now());
                         publish_frame(&shared, frame, &first_frame);
                     })
                     .register();

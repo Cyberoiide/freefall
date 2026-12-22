@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod control;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -53,7 +54,7 @@ use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, Control, FAKE_TARGET, RunHooks};
 use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::ChannelMonitor;
@@ -161,6 +162,45 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
 
+/// Take a bare `flag` out of the arguments; whether it was there.
+pub fn take_flag(args: Vec<String>, flag: &str) -> (Vec<String>, bool) {
+    let before = args.len();
+    let rest: Vec<String> = args.into_iter().filter(|a| a != flag).collect();
+    let found = rest.len() != before;
+    (rest, found)
+}
+
+/// `--listen`: one session that takes request after request from the
+/// control FIFO and the microphone ([`control`]). `--live`: a realtime
+/// model hears the microphone all the time and acts while you talk.
+pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> Result<(), String> {
+    let (controls_tx, controls) = std::sync::mpsc::channel();
+    if a.fake {
+        // The fixture screen, the real FIFO and microphone: tests the voice path.
+        let (monitor, tx) = ChannelMonitor::new();
+        control::start(tx, controls_tx, live)?;
+        let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+        let mut hooks = RunHooks::fake();
+        hooks.user_events = user_monitor(monitor);
+        return runner::run_listen(CLIENT_NAME, a, backends, hooks, controls, live, output);
+    }
+    let real = real_backends_listen(a.mode, a.private.as_deref(), Some((controls_tx, live)))?;
+    let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    if let Ok(path) = control::fifo_path() {
+        output(format!(
+            "controls: echo talk-start|talk-end|talk|stop|'text REQUEST' > {}",
+            path.display()
+        ));
+    }
+    let hooks = RunHooks {
+        target: real.target.unwrap_or(FAKE_TARGET),
+        user_events: user_monitor(monitor),
+        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        owner_token: None,
+    };
+    runner::run_listen(CLIENT_NAME, a, real.backends, hooks, controls, live, output)
+}
+
 /// The core's `UserMonitor`: the session polls it between brain messages and
 /// before every command.
 pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
@@ -181,7 +221,11 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let a = match runner::parse_args(&args) {
+    let (args, listen) = take_flag(args, "--listen");
+    let (args, live) = take_flag(args, "--live");
+    // Drive mode is wired up here: the portal's (or XTest) input, and a stop
+    // key (Esc twice, the GlobalShortcuts portal, or --listen's FIFO).
+    let a = match runner::parse_args_with(&args, true) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -192,6 +236,9 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
+    if listen || live {
+        return runner::exit_code(run_listen_real(&a, live, print));
+    }
     // A run without --text only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
@@ -206,13 +253,24 @@ pub fn main() -> i32 {
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    real_backends_listen(mode, private, None)
+}
+
+/// [`real_backends`] for `--listen`: `listen` gets the requests and the
+/// microphone ([`control`]), and its stop key stops everything, so drive
+/// mode works on a Wayland compositor without the GlobalShortcuts portal.
+pub fn real_backends_listen(
+    mode: Mode,
+    private: Option<&str>,
+    listen: Option<(std::sync::mpsc::Sender<Control>, bool)>,
+) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, listen)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, listen);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -249,10 +307,19 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(
+        mode: Mode,
+        private: Option<&str>,
+        listen: Option<(std::sync::mpsc::Sender<Control>, bool)>,
+    ) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
+        // The stop key of --listen feeds the same monitor as Esc twice.
+        let fifo = match listen {
+            Some((controls, live)) => Some(crate::control::start(tx.clone(), controls, live)?),
+            None => None,
+        };
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
         // neither connects to the accessibility bus nor turns it on.
         let mut atspi = match private {
@@ -313,9 +380,11 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 // No bound stop shortcut means no monitor: acting modes are refused.
-                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
-                    Ok(()) => (Some(monitor), None),
-                    Err(err) => (None, Some(err)),
+                // No bound stop shortcut means no monitor: acting modes are
+                // refused, unless --listen's stop key (sway's bindsym) is there.
+                let (monitor, monitor_error) = match (portal_dbus::start_shortcut_monitor(tx), &fifo) {
+                    (Ok(()), _) | (Err(_), Some(_)) => (Some(monitor), None),
+                    (Err(err), None) => (None, Some(err)),
                 };
                 Ok(Real {
                     backends: Backends {

@@ -27,7 +27,9 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
-        payload["system"] = system
+        # Fork: cache the long planner prompt. A cache hit skips most of the
+        # prefill: about 1.5 s instead of several to the first command.
+        payload["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
     return payload
 
 

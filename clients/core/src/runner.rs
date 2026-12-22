@@ -36,6 +36,12 @@ pub struct Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with(args, false)
+}
+
+/// [`parse_args`]; `allow_drive` lets a client whose drive mode is wired up
+/// (the Linux fork, with a stop key) take `--mode drive`.
+pub fn parse_args_with(args: &[String], allow_drive: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -68,7 +74,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    if a.mode == Mode::Drive && !allow_drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
@@ -302,6 +308,149 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// What the user does in a `--listen` session, from the OS side (a key the
+/// compositor binds, the microphone).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Control {
+    /// A typed request.
+    Text(String),
+    /// Microphone audio, PCM16 24 kHz mono, while the user talks.
+    Audio(Vec<u8>),
+    /// The push to talk ended: the brain transcribes it and acts.
+    AudioEnd,
+}
+
+/// How often a `--listen` session sends a frame: the brain sees the screen
+/// as it changes instead of once a second.
+pub const LISTEN_FRAME_EVERY: Duration = Duration::from_millis(200);
+
+/// Stay connected and take request after request: typed ones, push to talk
+/// and, with `live`, a realtime model that hears the microphone and acts
+/// while the user talks. Esc twice (or the stop key) stops what runs; the
+/// next request starts again. Ends only on an error or when `controls`
+/// closes.
+pub fn run_listen(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    mut hooks: RunHooks,
+    controls: std::sync::mpsc::Receiver<Control>,
+    live: bool,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
+    use std::sync::mpsc::TryRecvError;
+
+    let mut cfg = ClientConfig::new(client_name);
+    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
+    cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive;
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let mut c = Client::new(cfg, t, backends);
+    c.set_user_monitor(hooks.user_events);
+    let created = c.start(Duration::from_secs(5))?;
+    output(format!("session {} with {}", created.session, created.brain));
+    output(disclosure::line(&created, &disclosure::env_base_url));
+    if let Some(gate) = &mut hooks.consent {
+        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        recipients.extend(disclosure::brain_recipient(&a.brain));
+        gate.check(&recipients, &mut output)?;
+    }
+    c.capture_once()?;
+    let mut last_frame = Instant::now();
+    if live {
+        c.live_start()?;
+    }
+    output(format!(
+        "listening ({} mode{})",
+        a.mode.as_str(),
+        if live { ", live" } else { "" }
+    ));
+    let (mut shown_results, mut shown_said) = (0, 0);
+    let mut talking = false;
+    let mut was_stopped = false;
+    loop {
+        c.poll_user()?;
+        // Everything the user did since the last turn, in order.
+        loop {
+            let control = match controls.try_recv() {
+                Ok(control) => control,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err("the control channel closed".into()),
+            };
+            // A stop lasts until the user asks for something new.
+            if c.stopped() && control != Control::AudioEnd {
+                c.resume();
+                was_stopped = false;
+                output("resumed".into());
+                if live {
+                    c.live_start()?; // a no-op on the brain while Live still runs
+                }
+            }
+            match control {
+                Control::Text(text) => {
+                    c.capture_once()?;
+                    last_frame = Instant::now();
+                    output(format!("you: {text}"));
+                    c.send_text(&text)?;
+                }
+                Control::Audio(pcm) => {
+                    if !talking && !live {
+                        talking = true;
+                        output("talking...".into());
+                    }
+                    c.send_audio(&pcm)?;
+                }
+                Control::AudioEnd => {
+                    talking = false;
+                    if !c.stopped() {
+                        // The brain plans on the screen as it is when you let go.
+                        c.capture_once()?;
+                        last_frame = Instant::now();
+                        c.send_audio_end()?;
+                    }
+                }
+            }
+        }
+        // The brain: take all that is waiting, briefly wait for more.
+        let mut wait = Duration::from_millis(15);
+        for _ in 0..64 {
+            match c.pump(wait)? {
+                Some(BrainEvent::TaskUpdated(t)) => output(format!("task {}: {}", t.state, t.title)),
+                Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+                Some(_) => {}
+                None => break,
+            }
+            wait = Duration::from_millis(1);
+        }
+        if c.stopped() != was_stopped {
+            was_stopped = c.stopped();
+            if was_stopped {
+                output("stopped: everything the agent was doing".into());
+            }
+        }
+        for r in &c.results[shown_results..] {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        shown_results = c.results.len();
+        for s in &c.said[shown_said..] {
+            output(format!("say: {s}"));
+        }
+        shown_said = c.said.len();
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if last_frame.elapsed() >= LISTEN_FRAME_EVERY {
+            c.capture_once()?;
+            last_frame = Instant::now();
+        }
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -765,6 +914,10 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args_with(&s(&["--mode", "drive"]), true).unwrap().mode,
+            Mode::Drive
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

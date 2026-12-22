@@ -138,13 +138,38 @@ impl Portal {
     pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+        // Fork: name this connection's app (needs its .desktop file), so the
+        // portal can remember "always allow" and the restore token for it.
+        // Must come before any other portal call on the connection.
+        let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
+        if let Err(err) = self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &(app_id.as_str(), Options::new()),
+        ) {
+            eprintln!("portal: registering app id {app_id:?} failed ({err}); the portal will ask every time");
+        }
         let session = self.create_session(if remote { RD } else { SC })?;
         let handle = ObjectPath::from(&session);
+        // Fork: remember the user's pick (persist_mode 2, until revoked), so
+        // the share dialog shows once, not on every start. A remote session
+        // persists through SelectDevices, a screencast through SelectSources.
+        let restore = restore_token_path().and_then(|p| std::fs::read_to_string(p).ok());
+        let restore = restore.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let persist = |o: &mut Options| {
+            o.insert("persist_mode", Value::from(2u32));
+            if let Some(t) = restore {
+                o.insert("restore_token", Value::from(t.to_string()));
+            }
+        };
         if remote {
             let token = self.token();
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            persist(&mut o);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
         let token = self.token();
@@ -153,6 +178,9 @@ impl Portal {
         o.insert("types", Value::from(portal::source_type(private)));
         o.insert("multiple", Value::from(false));
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        if !remote {
+            persist(&mut o);
+        }
         if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
             // Some backends do not offer an embedded cursor: ask without it.
             let token = self.token();
@@ -166,6 +194,20 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        let saved = results.get("restore_token").and_then(|v| match &**v {
+            Value::Str(t) => Some(t.to_string()),
+            Value::Value(inner) => match &**inner {
+                Value::Str(t) => Some(t.to_string()),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let (Some(t), Some(path)) = (saved, restore_token_path()) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, t);
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -191,6 +233,14 @@ impl Portal {
             fd: Some(fd),
         })
     }
+}
+
+/// Where the portal's restore token is kept (fork): one per user.
+fn restore_token_path() -> Option<std::path::PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("freefall").join("portal-restore-token"))
 }
 
 fn parse_streams(v: &Value) -> Vec<Stream> {
@@ -418,6 +468,10 @@ impl RemoteInput {
 impl Input for RemoteInput {
     fn name(&self) -> &'static str {
         "portal-remote-desktop"
+    }
+
+    fn open_app(&mut self, name: &str) -> Result<&'static str, String> {
+        input::launch_app(name)
     }
 
     fn post(

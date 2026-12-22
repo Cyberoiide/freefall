@@ -85,7 +85,9 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+// A --listen session sends 5 frames a second; a slow model answers about
+// a frame up to ~10 s old, which must still map (fork).
+const KEEP_FRAMES: usize = 64;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -127,6 +129,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -164,6 +167,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -287,6 +291,36 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Microphone audio, PCM16 24 kHz mono little endian, as it is recorded.
+    /// Push to talk: the brain transcribes it at `send_audio_end` (and early,
+    /// in the pause before it). Live: the live model hears it at once.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq += 1;
+        let seq = self.audio_seq;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
+    }
+
+    /// The end of a push to talk: the brain transcribes what was said and runs it.
+    pub fn send_audio_end(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Live mode: one realtime model hears the microphone, watches the
+    /// frames and acts while the user talks.
+    pub fn live_start(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({}))
+    }
+
+    /// After Esc twice (or the stop key), take requests again in the same
+    /// session. Nothing queued survives the stop.
+    pub fn resume(&mut self) {
+        self.stopped = false;
+        self.arbiter = InputArbiter::new();
+        self.queue.clear();
+        self.wake = None;
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -632,7 +666,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -641,6 +675,9 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive {
+            return self.b.input.open_app(name).map(|via| json!({ "via": via }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

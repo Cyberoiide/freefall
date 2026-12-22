@@ -1,0 +1,14 @@
+# Fork (MYS-402): the Freefall brain for the --listen client.
+[Unit]
+Description=Freefall brain (planner, safety gate, speech to text)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/Developer/freefall/.venv/bin/freefall serve --runs-dir %h/.local/state/freefall/runs
+# The local magpie gateway needs no key; the Anthropic adapter wants one set.
+Environment=ANTHROPIC_API_KEY=magpie-local
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

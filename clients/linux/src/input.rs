@@ -193,3 +193,100 @@ mod tests {
         assert!(i.post(&[], Mode::Guide, None).is_err());
     }
 }
+
+/// `open "name"` in drive mode (fork): the installed app whose desktop entry
+/// is called `name` (its Name= or its file name, `firefox` for
+/// `org.mozilla.firefox.desktop`). Returns the desktop file id.
+pub fn find_app(name: &str, entries: &[(String, String)]) -> Option<String> {
+    let want = name.trim().trim_end_matches(".desktop").to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let by_name = entries.iter().find(|(_, n)| n.to_lowercase() == want);
+    let by_id = || {
+        entries.iter().find(|(id, _)| {
+            let id = id.to_lowercase();
+            id == want || id.rsplit('.').next() == Some(want.as_str())
+        })
+    };
+    let by_prefix = || entries.iter().find(|(_, n)| n.to_lowercase().starts_with(&want));
+    by_name.or_else(by_id).or_else(by_prefix).map(|(id, _)| id.clone())
+}
+
+/// Desktop entries on this computer: (file id without `.desktop`, Name=).
+pub fn desktop_entries() -> Vec<(String, String)> {
+    let home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.local/share")));
+    let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let mut out = Vec::new();
+    for dir in home.into_iter().chain(dirs.split(':').map(str::to_string)) {
+        let Ok(read) = std::fs::read_dir(format!("{dir}/applications")) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_suffix(".desktop"))
+            else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if text
+                .lines()
+                .any(|l| l.trim() == "NoDisplay=true" || l.trim() == "Hidden=true")
+            {
+                continue;
+            }
+            if let Some(n) = text.lines().find_map(|l| l.strip_prefix("Name=")) {
+                out.push((id.to_string(), n.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Start the app through its desktop entry (`gtk-launch`): no shell, and
+/// only an installed app can start.
+pub fn launch_app(name: &str) -> Result<&'static str, String> {
+    let id =
+        find_app(name, &desktop_entries()).ok_or_else(|| format!("bad_command: no installed app called {name:?}"))?;
+    let mut child = std::process::Command::new("gtk-launch")
+        .arg(&id)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("gtk-launch: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok("desktop-entry")
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::find_app;
+
+    #[test]
+    fn apps_match_by_name_then_file_id_then_prefix() {
+        let e = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let apps = e(&[
+            ("org.mozilla.firefox", "Firefox"),
+            ("org.gnome.Nautilus", "Files"),
+            ("code", "Visual Studio Code"),
+        ]);
+        assert_eq!(find_app("firefox", &apps).as_deref(), Some("org.mozilla.firefox"));
+        assert_eq!(find_app("Files", &apps).as_deref(), Some("org.gnome.Nautilus"));
+        assert_eq!(find_app("nautilus", &apps).as_deref(), Some("org.gnome.Nautilus"));
+        assert_eq!(find_app("visual studio", &apps).as_deref(), Some("code"));
+        assert_eq!(find_app("", &apps), None);
+        assert_eq!(find_app("photoshop", &apps), None);
+    }
+}

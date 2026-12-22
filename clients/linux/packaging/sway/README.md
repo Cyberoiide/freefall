@@ -1,0 +1,23 @@
+# Freefall on sway: talk, it clicks (fork)
+
+This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
+
+- `freefall-linux --listen --mode drive` keeps one session open. It takes request after request from a FIFO
+  (`$XDG_RUNTIME_DIR/freefall.ctl`) and from the microphone (`pw-record`, with 300 ms kept from before the key press).
+- Hold **Super+Z** and talk; let go and it acts. **Super+Escape** stops everything (`freefall.sway`).
+  `echo 'text open firefox' > $XDG_RUNTIME_DIR/freefall.ctl` types a request.
+- `--live` streams the microphone all the time to a Live model (needs `GEMINI_API_KEY` or an OpenAI key).
+- Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
+  installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
+- `open "App"` starts an installed app through its desktop entry (`gtk-launch`).
+
+Setup: build luminous from the AUR with `makepkg`, then
+
+```sh
+clients/linux/packaging/sway/luminous-user.sh xdg-desktop-portal-luminous-*.pkg.tar.zst
+uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python -e ".[voice,local-stt]"
+.venv/bin/freefall speech-model install parakeet:v3
+clients/linux/packaging/sway/install.sh
+```
+
+Logs: `journalctl --user -fu freefall-client`, timings: `freefall replay ~/.local/state/freefall/runs`.

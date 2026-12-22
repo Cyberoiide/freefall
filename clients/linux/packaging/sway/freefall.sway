@@ -1,0 +1,9 @@
+# Fork (MYS-402): Freefall keys for sway. Include from the sway config.
+# Hold Super+Z and talk; let go and it acts. Super+Escape stops everything.
+# Writes time out so a key press never hangs when the client is not running.
+bindsym --no-repeat $mod+z exec timeout 1 sh -c 'echo talk-start > "$XDG_RUNTIME_DIR/freefall.ctl"'
+bindsym --release $mod+z exec timeout 1 sh -c 'echo talk-end > "$XDG_RUNTIME_DIR/freefall.ctl"'
+bindsym $mod+Escape exec timeout 1 sh -c 'echo stop > "$XDG_RUNTIME_DIR/freefall.ctl"'
+# Start the client once sway has exported WAYLAND_DISPLAY to systemd (sway
+# here never reaches graphical-session.target).
+exec sh -c 'sleep 3; systemctl --user start freefall-client.service'

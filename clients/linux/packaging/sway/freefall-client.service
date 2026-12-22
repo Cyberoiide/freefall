@@ -1,0 +1,17 @@
+# Fork (MYS-402): the Linux client in --listen drive mode. Keys: see freefall.sway.
+[Unit]
+Description=Freefall client (talk, it clicks)
+# A failing start may open the share dialog each time: give up after 3 tries.
+StartLimitIntervalSec=120
+StartLimitBurst=3
+Requires=freefall-brain.service
+After=freefall-brain.service graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/freefall-linux --listen --mode drive --yes --max-width 1280
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
