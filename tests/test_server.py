@@ -644,3 +644,102 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def _replace_planner(monkeypatch):
+    """The first task clicks, then waits for good; every later one is done
+    at once. Returns one entry per planner call."""
+    asked = []
+
+    class Planner(FakeProvider):
+        async def stream(self, *a, **kw):
+            asked.append(len(asked))
+            if len(asked) == 1:
+                yield "click 4 6\n"
+                await asyncio.Event().wait()
+            yield 'done "ok"'
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+    return asked
+
+
+@pytest.mark.parametrize("spoken", [False, True])
+def test_a_new_request_replaces_the_running_task(monkeypatch, spoken):
+    """MYS-406: a new request (typed or spoken) while a task runs stops it the
+    way Stop does ("Paused": the client drops its queue and releases held
+    input) and starts the new one, instead of refusing it as busy."""
+    asked = _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            first = s.job
+            if spoken:  # stt fake:search hears "search"
+                await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 40)
+                await send(ws, "input.audio.end")
+            else:
+                await send(ws, "input.text.append", text="second")
+            await until(ws, "computer.label.updated", label="Paused")
+            await until(ws, "task.updated", title="first", state="stopped")
+            new = "search" if spoken else "second"
+            await until(ws, "task.updated", title=new, state="active")
+            assert first.cancelled()
+            await asyncio.sleep(0.02)  # stop asks for a frame newer than itself
+            await ws.send(frame(18))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'done "ok"' and c["seq"] == 18  # the new task, on the new frame
+            await ack(ws, c)
+            await until(ws, "task.updated", title=new, state="done")
+            assert len(asked) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["Stop.", "arrête"])
+def test_a_typed_stop_word_while_a_task_runs_only_stops(monkeypatch, text):
+    asked = _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            await send(ws, "input.text.append", text=text)
+            await until(ws, "task.updated", title="first", state="stopped")
+            await asyncio.sleep(0.1)
+            assert not s.turn_busy() and len(asked) == 1
+            assert [t.title for t in s.tasks.list()] == ["first"]
+
+    asyncio.run(run())
+
+
+def test_a_blank_request_does_not_stop_the_running_task(monkeypatch):
+    _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            await send(ws, "input.text.append", text="  ")
+            await until(ws, "error", code="bad_event")
+            assert s.turn_busy() and not s.stopped
+
+    asyncio.run(run())
+
+
+def test_a_replace_keeps_the_talk_being_recorded(monkeypatch):
+    """The user talks again while the last talk is transcribed: the replace
+    must not cut the start off the new recording."""
+    _replace_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await until(ws, "computer.commands")
+            s.audio.extend(b"\x00\x10" * 40)
+            await s.heard("second")
+            assert bytes(s.audio) == b"\x00\x10" * 40
+            await s.stop()  # a real stop still drops it
+            assert not s.audio
+
+    asyncio.run(run())

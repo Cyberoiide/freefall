@@ -670,11 +670,12 @@ class Session:
             failure = "Speech recognized. Task did not start."
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
-                # a task runs (a new task would only be refused as busy).
+                # a task runs (any other request replaces the running task).
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
             if not self.guard_tripped():
+                await self.replace()
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -810,6 +811,11 @@ class Session:
                     await self.heard(d["text"])
                 else:
                     self.request_pointer = _point(d.get("pointer"))
+                    if not replay and self.turn_busy() and is_stop(d["text"]):
+                        await self.stop()  # like the spoken word: nothing starts
+                        return
+                    if d["text"].strip():  # a blank request is refused by start(): it stops nothing
+                        await self.replace()
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     await self.start(d["text"], user=not replay)
@@ -1084,6 +1090,20 @@ class Session:
     def idle(self):
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
+
+    async def replace(self):
+        """A new request from the user (spoken or typed in the app) changes
+        course: whatever holds the turn stops the way Stop stops it, so the new
+        task can start. "Paused" tells the client to drop the old task's queued
+        commands and release held input before the new task's commands come.
+        A task that asked the user something has already ended ("asked"): the
+        new request is its answer, so nothing needs stopping then. Live, MCP
+        and Insert keep refusing while busy: they are not the user changing
+        their mind."""
+        if self.turn_busy():
+            log(f"new request replaces task {self.current}")
+            # The user may already be talking again: keep that recording whole.
+            await self.stop(drop_audio=False)
 
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
@@ -1660,13 +1680,14 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, drop_audio=True):
         self.stopping = True
         try:
             cancelled = []
             tools = []
-            self.drop_audio()
-            self.audio_overflow = False
+            if drop_audio:
+                self.drop_audio()
+                self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
