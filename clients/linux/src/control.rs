@@ -192,6 +192,7 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         .map_err(|e| format!("microphone recorder: {e}"))?;
     let mut out = child.stdout.take().ok_or("the recorder has no stdout")?;
     let mut talk = Talk::new(live);
+    let overlay = crate::overlay::Sink::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
         let n = out.read(&mut buf).map_err(|e| format!("read: {e}"))?;
@@ -207,7 +208,16 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         if wanted == CANCEL {
             let _ = state.compare_exchange(CANCEL, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
+        let was_on = talk.on.is_some();
         let out = talk.chunk(&buf[..n], wanted);
+        if let Some(o) = &overlay {
+            match (was_on, talk.on.is_some()) {
+                (false, true) => o.send(&serde_json::json!({ "ev": "talk", "on": true })),
+                (true, false) => o.send(&serde_json::json!({ "ev": "talk", "on": false })),
+                (true, true) => o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) })),
+                _ => {}
+            }
+        }
         if wanted == TALK && out.last() == Some(&Control::AudioEnd) {
             let _ = state.compare_exchange(TALK, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }

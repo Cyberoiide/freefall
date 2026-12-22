@@ -1,0 +1,9 @@
+# Fork (MYS-402): the on-screen companion (a port of the macOS one).
+[Unit]
+Description=Freefall companion overlay
+Before=freefall-client.service
+
+[Service]
+ExecStart=%h/.local/bin/freefall-overlay
+Restart=on-failure
+RestartSec=3

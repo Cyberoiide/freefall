@@ -1,0 +1,604 @@
+#!/usr/bin/python3 -I
+"""Freefall companion overlay for sway (fork, MYS-402).
+
+A port of the macOS companion (app/Sources/FreefallClient/UI: BuddyViews,
+BuddyModel, Overlay, Theme, Flight): the drop that listens, thinks, flies to
+where the agent acts, leaves a trail and a ripple, and speaks in a bubble.
+A transparent layer-shell surface over the whole output that takes no input.
+
+Events come from freefall-linux --listen as JSON datagrams on
+$XDG_RUNTIME_DIR/freefall-overlay.sock:
+  talk {on}, level {db}, task {state,title}, label {label}, say {text},
+  error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
+  scroll, stopped.
+
+Wayland gives no global pointer position, so where the Mac companion follows
+the pointer, this one rests where the agent last put the pointer, and at a
+dock (bottom right) when idle.
+"""
+
+import json
+import math
+import os
+import socket
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("PangoCairo", "1.0")
+import cairo  # noqa: E402
+from gi.repository import GLib, Gtk, GtkLayerShell, Pango, PangoCairo  # noqa: E402
+
+
+def hexc(h, a=1.0):
+    h = h.lstrip("#")
+    return (int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255, a)
+
+
+# Theme.swift, dark variants.
+CANOPY, CANOPY_HI, CANOPY_DEEP = hexc("FF7246"), hexc("FF9C73"), hexc("F0582B")
+SKY = hexc("7EAFFF")
+HOLD, HOLD_DEEP = hexc("FFBB2E"), hexc("E8A010")
+CUTAWAY = hexc("FF5577")
+LANDED = hexc("38C98B")
+INK, INK2 = hexc("F3F4F7"), hexc("A4A9B5")
+HAIRLINE = (1, 1, 1, 0.09)
+TINT = hexc("1E2028", 0.78)
+SOLID = hexc("1D1F26")
+SURFACE = SOLID if os.environ.get("FREEFALL_SOLID") == "1" else TINT
+FONT = os.environ.get("FREEFALL_OVERLAY_FONT", "Inter, Cantarell, Noto Sans, sans")
+
+REST = (24.0, 20.0)  # tip offset from the pointer (Theme.swift:96)
+K = 120.0
+DAMP = 2 * math.sqrt(K) * 0.72
+STATES_WORD = {
+    "listening": "Listening",
+    "thinking": "Thinking",
+    "working": "Working",
+    "waiting": "Waiting for you",
+    "paused": "Paused",
+    "error": "Error",
+    "done": "Done",
+}
+DOT = {"waiting": HOLD, "paused": HOLD, "error": CUTAWAY, "done": LANDED}
+GLOW = {
+    "working": (CANOPY, 0.55, 10, 6),
+    "waiting": (HOLD, 0.45, 7, 4),
+    "paused": (HOLD, 0.45, 7, 4),
+    "error": (CUTAWAY, 0.40, 6, 4),
+}
+
+
+def fill_stops(state):
+    if state in ("waiting", "paused"):
+        return [(HOLD[:3] + (0.85,)), HOLD, HOLD_DEEP]
+    if state == "error":
+        return [(CUTAWAY[:3] + (0.85,)), CUTAWAY, CUTAWAY]
+    return [CANOPY_HI, CANOPY, CANOPY_DEEP]
+
+
+def drop_path(cr):
+    cr.move_to(3, 3)
+    cr.line_to(18.43, 7.34)
+    cr.arc(16, 16, 9, math.atan2(-8.66, 2.43), math.atan2(2.43, -8.66))
+    cr.close_path()
+
+
+def rounded(cr, x, y, w, h, r):
+    r = min(r, h / 2, w / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def shadowed(cr, path_fn):
+    """The floating surface's two shadows (black .16 r9 y+6, .10 r1 y+1), cairo has no blur: layered strokes."""
+    for i in range(6, 0, -1):
+        cr.save()
+        cr.translate(0, 6)
+        path_fn()
+        cr.set_source_rgba(0, 0, 0, 0.16 / 6)
+        cr.set_line_width(i * 3)
+        cr.stroke()
+        cr.restore()
+    cr.save()
+    cr.translate(0, 1)
+    path_fn()
+    cr.set_source_rgba(0, 0, 0, 0.10)
+    cr.fill()
+    cr.restore()
+
+
+def surface(cr, path_fn):
+    shadowed(cr, path_fn)
+    path_fn()
+    cr.set_source_rgba(*SURFACE)
+    cr.fill_preserve()
+    cr.set_source_rgba(*HAIRLINE)
+    cr.set_line_width(0.5)
+    cr.stroke()
+
+
+def layout(cr, text, px, weight=Pango.Weight.NORMAL, width=None, lines=None):
+    lay = PangoCairo.create_layout(cr)
+    fd = Pango.FontDescription.from_string(FONT)
+    fd.set_absolute_size(px * Pango.SCALE)
+    fd.set_weight(weight)
+    lay.set_font_description(fd)
+    lay.set_text(text, -1)
+    if width:
+        lay.set_width(int(width * Pango.SCALE))
+        lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+    if lines:
+        lay.set_height(-lines)
+        lay.set_ellipsize(Pango.EllipsizeMode.END)
+    w, h = lay.get_pixel_size()
+    return lay, w, h
+
+
+def short(text, n):
+    text = " ".join(str(text).split())
+    if len(text) <= n:
+        return text
+    cut = text[:n].rsplit(" ", 1)[0] or text[:n]
+    return cut.rstrip(",;:-") + "…"
+
+
+def ease(u):
+    return 4 * u**3 if u < 0.5 else 1 - (-2 * u + 2) ** 3 / 2
+
+
+class Flight:
+    def __init__(self, s, t, ripple, now):
+        self.s, self.t, self.ripple, self.start = s, t, ripple, now
+        dx, dy = t[0] - s[0], t[1] - s[1]
+        d = math.hypot(dx, dy)
+        n = (0.0, -1.0)
+        if d > 0:
+            a, b = (-dy / d, dx / d), (dy / d, -dx / d)
+            n = a if a[1] < 0 else b if b[1] < 0 else (a if a[0] < 0 else b)
+        lift = min(0.22 * d, 110)
+        self.c = ((s[0] + t[0]) / 2 + n[0] * lift, (s[1] + t[1]) / 2 + n[1] * lift)
+        self.dur = min(max(d / 900, 0.55), 1.2) / float(os.environ.get("FREEFALL_OVERLAY_SPEED", "1"))
+
+    def at(self, now):
+        u = min(max((now - self.start) / self.dur, 0.0), 1.0)
+        e = ease(u)
+        (sx, sy), (cx, cy), (tx, ty) = self.s, self.c, self.t
+        x = (1 - e) ** 2 * sx + 2 * (1 - e) * e * cx + e * e * tx
+        y = (1 - e) ** 2 * sy + 2 * (1 - e) * e * cy + e * e * ty
+        gx = 2 * (1 - e) * (cx - sx) + 2 * e * (tx - cx)
+        gy = 2 * (1 - e) * (cy - sy) + 2 * e * (ty - cy)
+        angle = (math.degrees(math.atan2(gy, gx)) + 135 + 180) % 360 - 180
+        tilt = max(-40.0, min(40.0, angle * math.sin(math.pi * u)))
+        return (x, y), tilt, 1 + 0.12 * math.sin(math.pi * u), u
+
+
+class Buddy:
+    def __init__(self, win):
+        self.win = win
+        self.w, self.h = 1920, 1080
+        self.state, self.prev, self.changed = "idle", "idle", time.monotonic()
+        self.text = ""
+        self.talking = False
+        self.raw, self.level = 0.0, 0.0
+        self.pointer = None
+        self.tip = None
+        self.v = (0.0, 0.0)
+        self.flight = None
+        self.ripples = []
+        self.burst = None
+        self.shake = None
+        self.bubble = None
+        self.last = time.monotonic()
+        self.dirty = None
+
+    def dock(self):
+        return (self.w - 150.0, self.h - 140.0)
+
+    def set_state(self, state, text=None):
+        now = time.monotonic()
+        if state != self.state:
+            self.prev, self.state, self.changed = self.state, state, now
+        self.text = text if text is not None else STATES_WORD.get(state, "")
+        if state == "done":
+            self.burst = now
+        if state == "error":
+            self.shake = now
+
+    def say(self, text, kind="say"):
+        self.bubble = {"text": " ".join(str(text).split()), "kind": kind, "start": time.monotonic()}
+
+    def fly(self, x, y, ripple):
+        now = time.monotonic()
+        self.flight = Flight(self.tip, (float(x), float(y)), ripple, now)
+
+    def event(self, ev):
+        kind = ev.get("ev")
+        if kind == "talk":
+            self.talking = bool(ev.get("on"))
+            self.set_state("listening" if self.talking else "thinking")
+        elif kind == "level":
+            self.raw = min(max((float(ev.get("db", -100)) + 50) / 50, 0.0), 1.0)
+        elif kind == "label":
+            word = ev.get("label", "")
+            mapping = {"Thinking": "thinking", "Working": "working", "Paused": "paused", "Waiting for you": "waiting"}
+            if word == "Listening" and self.talking:
+                self.set_state("listening")
+            elif word in mapping:
+                self.set_state(mapping[word])
+            elif self.state not in ("done", "error", "paused"):
+                self.set_state("idle")
+        elif kind == "task":
+            st = ev.get("state")
+            if st == "active" and ev.get("title"):
+                self.say(ev["title"], "transcript")
+                if self.state in ("idle", "listening", "done"):
+                    self.set_state("thinking")
+            elif st == "done" and self.state != "error":
+                self.set_state("done")
+            elif st == "stopped" and self.state != "error":
+                self.set_state("paused", "Stopped")
+        elif kind == "say":
+            self.say(ev.get("text", ""))
+        elif kind == "error":
+            self.set_state("error", short(ev.get("text") or ev.get("code") or "Error", 40))
+        elif kind == "stopped":
+            self.flight = None
+            self.set_state("paused", "Stopped")
+        elif kind in ("move", "click"):
+            self.set_state("working")
+            self.fly(ev["x"], ev["y"], kind == "click")
+        elif kind == "type":
+            self.set_state("working", short("Typing “%s”" % ev.get("text", ""), 28))
+        elif kind == "key":
+            self.set_state("working", short(ev.get("keys", ""), 28))
+        elif kind == "scroll":
+            self.set_state("working", "Scrolling")
+
+    # ------------------------------------------------------------ the frame
+    def step(self, now):
+        dt = min(0.05, now - self.last)
+        self.last = now
+        if self.tip is None:
+            self.pointer = self.dock()
+            self.tip = (self.pointer[0] + REST[0], self.pointer[1] + REST[1])
+        tau = 0.04 if self.raw > self.level else 0.18
+        self.level += (self.raw - self.level) * (1 - math.exp(-dt / tau))
+        if self.state in ("done", "error", "paused") and now - self.changed > 4:
+            self.set_state("idle")
+            self.pointer = self.dock()
+        self.tilt, self.scale = 0.0, 1.0
+        if self.flight:
+            pos, self.tilt, self.scale, u = self.flight.at(now)
+            self.tip = pos
+            if u >= 1:
+                t = self.flight.t
+                if self.flight.ripple:
+                    self.ripples.append((now, t))
+                self.flight = None
+                self.tip, self.v = t, (0.0, 0.0)
+                self.pointer = (t[0] - REST[0], t[1] - REST[1])
+        elif self.state not in ("working", "waiting"):
+            tx, ty = self.pointer[0] + REST[0], self.pointer[1] + REST[1]
+            ax = K * (tx - self.tip[0]) - DAMP * self.v[0]
+            ay = K * (ty - self.tip[1]) - DAMP * self.v[1]
+            self.v = (self.v[0] + ax * dt, self.v[1] + ay * dt)
+            self.tip = (self.tip[0] + self.v[0] * dt, self.tip[1] + self.v[1] * dt)
+        self.ripples = [r for r in self.ripples if now - r[0] < 0.6]
+        if self.burst and now - self.burst > 0.7:
+            self.burst = None
+        if self.bubble and self.bubble["kind"] == "say":
+            b = self.bubble
+            n, words = len(b["text"]), len(b["text"].split())
+            if now > b["start"] + min(0.9, 0.022 * n) + 3 + 0.04 * words + 0.4:
+                self.bubble = None
+
+    def draw(self, cr, now):
+        if self.tip is None:
+            self.step(now)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        box = [1e9, 1e9, -1e9, -1e9]
+
+        def grow(x0, y0, x1, y1):
+            box[0], box[1] = min(box[0], x0), min(box[1], y0)
+            box[2], box[3] = max(box[2], x1), max(box[3], y1)
+
+        tx, ty = self.tip
+        # Trail (Flight.swift:59-70): 12 samples, 22 ms apart, under the body.
+        if self.flight:
+            for i in range(1, 13):
+                ts = now - i * 0.022
+                if ts < self.flight.start:
+                    break
+                (px, py), _, _, _ = self.flight.at(ts)
+                k = (i - 1) / 11
+                r = (7 - 6 * k) / 2
+                cr.arc(px + 13, py + 13, r, 0, 2 * math.pi)
+                cr.set_source_rgba(*CANOPY[:3], 0.45 * (1 - k))
+                cr.fill()
+                grow(px, py, px + 26, py + 26)
+        for t0, (rx, ry) in self.ripples:
+            k = (now - t0) / 0.6
+            s = 0.4 + 1.2 * k
+            cr.arc(rx, ry, 13 * s, 0, 2 * math.pi)
+            cr.set_source_rgba(*CANOPY[:3], 0.7 * (1 - k))
+            cr.set_line_width(2 * s)
+            cr.stroke()
+            grow(rx - 30, ry - 30, rx + 30, ry + 30)
+        self.draw_body(cr, now)
+        grow(tx - 60, ty - 60, tx + 90, ty + 90)
+        cx, cy = tx + 13, ty + 13
+        if self.state != "idle" and self.text:
+            grow(*self.draw_pill(cr, now, cx, cy + 37))
+        if self.bubble:
+            grow(*self.draw_bubble(cr, now, cx, cy))
+        return box
+
+    def draw_body(self, cr, now):
+        st = self.state
+        cr.save()
+        cr.translate(self.tip[0] - 3, self.tip[1] - 3)
+        breath = 0.0
+        if not self.flight and now - self.changed > 2:
+            breath = (1 - math.cos(2 * math.pi * (now - self.changed - 2) / 3.6)) / 2
+        shake = 0.0
+        if self.shake is not None and now - self.shake < 0.4:
+            tau = now - self.shake
+            shake = 6 * math.sin(2 * math.pi * 3 * tau / 0.4) * (1 - tau / 0.4)
+        cr.translate(16 + shake, 16 - 1.5 * breath)
+        cr.scale((1 + 0.035 * breath) * self.scale, (1 + 0.035 * breath) * self.scale)
+        cr.rotate(math.radians(self.tilt))
+        cr.translate(-16, -16)
+        # Glow: the group's drop shadow, as a soft radial halo.
+        col, a, rad, dy = GLOW.get(st, (CANOPY, 0.40, 6, 4))
+        g = cairo.RadialGradient(16, 16 + dy, 4, 16, 16 + dy, 9 + rad * 1.1)
+        g.add_color_stop_rgba(0, *col[:3], a)
+        g.add_color_stop_rgba(1, *col[:3], 0)
+        cr.arc(16, 16 + dy, 9 + rad * 1.1, 0, 2 * math.pi)
+        cr.set_source(g)
+        cr.fill()
+        if st == "listening":
+            L = self.level
+            for scale, width, alpha in ((1 + L * 0.9, 1.6, 0.55), (1.3 + L * 1.3, 1.2, 0.22)):
+                cr.arc(16, 16, 11 * scale, 0, 2 * math.pi)
+                cr.set_source_rgba(*CANOPY[:3], alpha)
+                cr.set_line_width(width * scale)
+                cr.stroke()
+        if self.burst is not None and now - self.burst < 0.6:
+            b = now - self.burst
+            s = 0.6 + 1.6 * (b / 0.6)
+            cr.arc(16, 16, 11 * s, 0, 2 * math.pi)
+            cr.set_source_rgba(*LANDED[:3], 0.5 * (1 - b / 0.6))
+            cr.set_line_width(2 * s)
+            cr.stroke()
+        # Fill, crossfading from the previous state's over 0.18 s.
+        k = min(1.0, (now - self.changed) / 0.18)
+        for state, alpha in ((self.prev, 1 - k), (st, k)):
+            if alpha <= 0:
+                continue
+            stops = fill_stops(state)
+            lg = cairo.LinearGradient(0, 0, 28, 28)
+            for off, c in zip((0, 0.5, 1), stops):
+                lg.add_color_stop_rgba(off, *c[:3], c[3] * alpha)
+            drop_path(cr)
+            cr.set_source(lg)
+            cr.fill()
+        if st == "thinking":
+            phase = (now % 1.1) / 1.1
+            cr.save()
+            drop_path(cr)
+            cr.clip()
+            cr.translate(14 - 24 + 48 * phase, 14)
+            cr.rotate(math.radians(25))
+            sg = cairo.LinearGradient(-7, 0, 7, 0)
+            sg.add_color_stop_rgba(0, 1, 1, 1, 0)
+            sg.add_color_stop_rgba(1 / 3, 1, 1, 1, 0.8)
+            sg.add_color_stop_rgba(2 / 3, *SKY[:3], 0.5)
+            sg.add_color_stop_rgba(1, *SKY[:3], 0)
+            cr.rectangle(-7, -24, 14, 48)
+            cr.set_source(sg)
+            cr.fill()
+            cr.restore()
+        cr.save()
+        cr.translate(12.5, 12.5)
+        cr.rotate(-math.pi / 4)
+        cr.scale(4.5, 3)
+        cr.arc(0, 0, 1, 0, 2 * math.pi)
+        cr.restore()
+        cr.set_source_rgba(1, 1, 1, 0.35)
+        cr.fill()
+        drop_path(cr)
+        cr.set_source_rgba(1, 1, 1, 0.95)
+        cr.set_line_width(1.6)
+        cr.stroke()
+        cr.set_source_rgba(1, 1, 1, 1)
+        if st in ("waiting", "paused"):
+            for x in (12.7, 17.1):
+                rounded(cr, x, 12.5, 2.2, 7, 0.8)
+                cr.fill()
+        elif st == "error":
+            lay, w, h = layout(cr, "!", 10, Pango.Weight.HEAVY)
+            cr.move_to(16 - w / 2, 16 - h / 2)
+            PangoCairo.show_layout(cr, lay)
+        elif st == "done":
+            cr.move_to(13, 16.2)
+            cr.line_to(15.1, 18.3)
+            cr.line_to(19.2, 13.7)
+            cr.set_line_width(1.6)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.stroke()
+        cr.restore()
+
+    def draw_pill(self, cr, now, mx, my):
+        lay, tw, th = layout(cr, self.text, 12, Pango.Weight.SEMIBOLD)
+        w, h = 10 + 6 + 7 + tw + 7 + 18 + 4, 26
+        x, y = mx - w / 2, my - h / 2
+        surface(cr, lambda: rounded(cr, x, y, w, h, h / 2))
+        dot = DOT.get(self.state, CANOPY)
+        alpha = 0.55 + 0.45 * math.cos(2 * math.pi * now / 1.2) if self.state == "listening" else 1
+        cr.arc(x + 10 + 3, my, 3, 0, 2 * math.pi)
+        cr.set_source_rgba(*dot[:3], alpha)
+        cr.fill()
+        tx = x + 10 + 6 + 7
+        cr.move_to(tx, my - th / 2)
+        cr.set_source_rgba(*INK)
+        PangoCairo.show_layout(cr, lay)
+        if self.state == "thinking":
+            phase = (now % 1.1) / 1.1
+            sg = cairo.LinearGradient(tx, 0, tx + tw, 0)
+            for off, a in ((phase - 0.25, 0), (phase, 1), (phase + 0.25, 0)):
+                sg.add_color_stop_rgba(min(max(off, 0), 1), *SKY[:3], a)
+            cr.move_to(tx, my - th / 2)
+            cr.set_source(sg)
+            PangoCairo.show_layout(cr, lay)
+        bx = x + w - 4 - 9
+        cr.arc(bx, my, 9, 0, 2 * math.pi)
+        cr.set_source_rgba(*INK[:3], 0.10)
+        cr.fill()
+        rounded(cr, bx - 3.5, my - 3.5, 7, 7, 1.5)
+        cr.set_source_rgba(*INK)
+        cr.fill()
+        return (x - 20, y - 10, x + w + 20, y + h + 24)
+
+    def draw_bubble(self, cr, now, cx, cy):
+        b = self.bubble
+        text = b["text"]
+        opacity, dy = 1.0, 0.0
+        if b["kind"] == "say":
+            n = max(1, len(text))
+            per = min(0.022, 0.9 / n)
+            text = text[: int((now - b["start"]) / per) + 1]
+            fade_at = b["start"] + min(0.9, 0.022 * n) + 3 + 0.04 * len(b["text"].split())
+            if now > fade_at:
+                opacity = max(0.0, 1 - (now - fade_at) / 0.4)
+                dy = -4 * (1 - opacity)
+        lay, tw, th = layout(cr, text or " ", 13.5, Pango.Weight.MEDIUM, width=216, lines=4)
+        caret = b["kind"] == "transcript"
+        w = 12 + tw + (6 if caret else 0) + 12 + 8
+        h = th + 18
+        flip = cx + 24 + 240 > self.w
+        x = cx - 16 - w if flip else cx + 16
+        y = cy - h / 2 + dy
+        cr.push_group()
+
+        def shape():
+            bx = x if flip else x + 8
+            rounded(cr, bx, y, w - 8, h, min(14, h / 2))
+            m = y + h / 2
+            if flip:
+                ex = x + w - 8
+                cr.move_to(ex - 1, m - 5)
+                cr.curve_to(ex + 2, m - 1, ex + 2, m - 1, ex, m)
+                cr.curve_to(ex + 2, m + 1, ex + 2, m + 1, ex - 1, m + 5)
+            else:
+                cr.move_to(x + 8 + 1, m - 5)
+                cr.curve_to(x + 8 - 2, m - 1, x + 8 - 2, m - 1, x + 8, m)
+                cr.curve_to(x + 8 - 2, m + 1, x + 8 - 2, m + 1, x + 8 + 1, m + 5)
+            cr.close_path()
+
+        surface(cr, shape)
+        tx = x + (12 if flip else 20)
+        cr.move_to(tx, y + 9)
+        cr.set_source_rgba(*(INK2 if caret else INK))
+        PangoCairo.show_layout(cr, lay)
+        if caret and now % 1 < 0.5:
+            last = lay.get_line_count() - 1
+            _, ext = lay.get_line(last).get_pixel_extents()
+            cr.rectangle(tx + ext.width + 3, y + 9 + th - 16, 1.5, 15)
+            cr.set_source_rgba(*CANOPY)
+            cr.fill()
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(opacity)
+        return (x - 20, y - 12, x + w + 20, y + h + 24)
+
+
+class Overlay(Gtk.Window):
+    def __init__(self):
+        super().__init__()
+        self.buddy = Buddy(self)
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_namespace(self, "freefall-overlay")
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(self, edge, True)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        self.set_app_paintable(True)
+        visual = self.get_screen().get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.connect("draw", self.on_draw)
+        self.connect("size-allocate", self.on_size)
+        self.connect("realize", lambda *_: self.input_shape_combine_region(cairo.Region()))
+        self.prev_box = None
+        self.show_all()
+        self.input_shape_combine_region(cairo.Region())
+        GLib.timeout_add(16, self.tick)
+
+    def on_size(self, _w, alloc):
+        self.buddy.w, self.buddy.h = alloc.width, alloc.height
+        if self.buddy.state == "idle" and not self.buddy.flight:
+            self.buddy.pointer = self.buddy.dock()
+
+    def on_draw(self, _w, cr):
+        self.box = self.buddy.draw(cr, time.monotonic())
+        return True
+
+    def tick(self):
+        now = time.monotonic()
+        self.buddy.step(now)
+        # Redraw only around what moves (last frame's box and this one's).
+        b = self.buddy
+        tx, ty = b.tip
+        box = getattr(self, "box", None) or (tx - 60, ty - 60, tx + 90, ty + 90)
+        if self.prev_box:
+            box = (min(box[0], self.prev_box[0]), min(box[1], self.prev_box[1]),
+                   max(box[2], self.prev_box[2]), max(box[3], self.prev_box[3]))
+        if b.flight:
+            box = (0, 0, b.w, b.h)  # a flight crosses the screen: cheap enough for its second
+        x0, y0 = max(0, int(box[0]) - 4), max(0, int(box[1]) - 4)
+        self.queue_draw_area(x0, y0, int(box[2]) - x0 + 8, int(box[3]) - y0 + 8)
+        self.prev_box = getattr(self, "box", None)
+        return True
+
+
+def main():
+    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "freefall-overlay.sock")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sock.bind(path)
+    os.chmod(path, 0o600)
+    sock.setblocking(False)
+    win = Overlay()
+
+    def readable(*_):
+        while True:
+            try:
+                data = sock.recv(65536)
+            except BlockingIOError:
+                return True
+            try:
+                win.buddy.event(json.loads(data))
+            except (ValueError, KeyError, TypeError):
+                continue
+
+    GLib.io_add_watch(sock.fileno(), GLib.IO_IN, readable)
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

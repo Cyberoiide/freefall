@@ -8,4 +8,4 @@ bindsym --no-repeat $mod+z exec timeout 1 sh -c 'echo talk > "$XDG_RUNTIME_DIR/f
 bindsym $mod+Escape exec timeout 1 sh -c 'echo stop > "$XDG_RUNTIME_DIR/freefall.ctl"'
 # Start the client once sway has exported WAYLAND_DISPLAY to systemd (sway
 # here never reaches graphical-session.target).
-exec sh -c 'sleep 3; systemctl --user start freefall-client.service'
+exec sh -c 'sleep 3; systemctl --user start freefall-overlay.service freefall-client.service'

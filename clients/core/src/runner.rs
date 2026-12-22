@@ -338,6 +338,7 @@ pub fn run_listen(
     mut hooks: RunHooks,
     controls: std::sync::mpsc::Receiver<Control>,
     live: bool,
+    notify: Option<Box<dyn FnMut(serde_json::Value)>>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     use std::sync::mpsc::TryRecvError;
@@ -349,6 +350,11 @@ pub fn run_listen(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    c.notify = notify;
+    c.fly_ms = std::env::var("FREEFALL_FLY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     output(disclosure::line(&created, &disclosure::env_base_url));

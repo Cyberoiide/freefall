@@ -154,6 +154,12 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Fork: what the session does, for an on-screen overlay (JSON events:
+    /// move, click, type, key, scroll, say, task, label, error, stopped).
+    pub notify: Option<Box<dyn FnMut(Value)>>,
+    /// Fork: in drive mode, how long the pointer's target shows before the
+    /// input goes out, so the overlay's companion flies there first.
+    pub fly_ms: u64,
 }
 
 impl<T: Transport> Client<T> {
@@ -184,6 +190,14 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            notify: None,
+            fly_ms: 0,
+        }
+    }
+
+    fn tell(&mut self, v: Value) {
+        if let Some(n) = self.notify.as_mut() {
+            n(v);
         }
     }
 
@@ -453,9 +467,16 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.tell(json!({ "ev": "label", "label": l.label }));
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.tell(json!({ "ev": "say", "text": s.text }));
+            }
+            BrainEvent::Error(e) => {
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+                self.tell(json!({ "ev": "error", "code": e.code, "text": e.message }));
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
@@ -494,7 +515,11 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                let v = json!({ "ev": "task", "state": t.state, "title": t.title });
+                self.tell(v);
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -586,6 +611,7 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        self.show(&events);
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -611,6 +637,38 @@ impl<T: Transport> Client<T> {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Fork: tell the overlay what these events will do, and in drive mode
+    /// give the companion `fly_ms` to reach the pointer's target first.
+    fn show(&mut self, events: &[plan::PlannedEvent]) {
+        use plan::PlannedEvent as E;
+        let mut at = None;
+        let (mut click, mut keys, mut text, mut scroll) = (false, Vec::new(), String::new(), false);
+        for e in events {
+            match e {
+                E::MouseMove { x, y } => at = at.or(Some((*x, *y))),
+                E::MouseDown { .. } => click = true,
+                E::KeyDown { key } => keys.push(key.clone()),
+                E::Unicode { text: t } => text.push_str(t),
+                E::Scroll { .. } => scroll = true,
+                _ => {}
+            }
+        }
+        if let Some((x, y)) = at {
+            self.tell(json!({ "ev": if click { "click" } else { "move" }, "x": x, "y": y }));
+            if self.cfg.mode == Mode::Drive && self.fly_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.fly_ms));
+            }
+        }
+        if !text.is_empty() {
+            self.tell(json!({ "ev": "type", "text": text }));
+        } else if !keys.is_empty() {
+            self.tell(json!({ "ev": "key", "keys": keys.join("+") }));
+        }
+        if scroll {
+            self.tell(json!({ "ev": "scroll" }));
         }
     }
 
@@ -769,6 +827,7 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.tell(json!({ "ev": "stopped" }));
                 NackScope::Escape
             }
         };

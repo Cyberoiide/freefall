@@ -5,6 +5,7 @@ Description=Freefall client (talk, it clicks)
 StartLimitIntervalSec=120
 StartLimitBurst=3
 Requires=freefall-brain.service
+Wants=freefall-overlay.service
 After=freefall-brain.service graphical-session.target
 PartOf=graphical-session.target
 

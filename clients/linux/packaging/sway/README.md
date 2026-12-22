@@ -9,6 +9,9 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
 - `--live` streams the microphone all the time to a Live model (needs `GEMINI_API_KEY` or an OpenAI key).
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
   installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
+- `freefall-overlay` draws the macOS companion (the drop, its states, flight, trail, ripple, pill and speech
+  bubble) on a click-through layer-shell surface, from events on `$XDG_RUNTIME_DIR/freefall-overlay.sock`.
+  Wayland gives no pointer position, so it rests where the agent acted, or at the bottom right.
 - `open "App"` starts an installed app through its desktop entry (`gtk-launch`).
 
 Setup: build luminous from the AUR with `makepkg`, then

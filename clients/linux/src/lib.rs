@@ -34,6 +34,7 @@ pub mod display;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
+pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -182,7 +183,16 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         let mut hooks = RunHooks::fake();
         hooks.user_events = user_monitor(monitor);
-        return runner::run_listen(CLIENT_NAME, a, backends, hooks, controls, live, output);
+        return runner::run_listen(
+            CLIENT_NAME,
+            a,
+            backends,
+            hooks,
+            controls,
+            live,
+            overlay::notifier(),
+            output,
+        );
     }
     let real = real_backends_listen(a.mode, a.private.as_deref(), Some((controls_tx, live)))?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
@@ -198,7 +208,16 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token: None,
     };
-    runner::run_listen(CLIENT_NAME, a, real.backends, hooks, controls, live, output)
+    runner::run_listen(
+        CLIENT_NAME,
+        a,
+        real.backends,
+        hooks,
+        controls,
+        live,
+        overlay::notifier(),
+        output,
+    )
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
