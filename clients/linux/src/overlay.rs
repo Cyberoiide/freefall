@@ -6,6 +6,10 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 
 pub fn socket_path() -> Option<PathBuf> {
+    // A private overlay socket for a test client next to the installed one.
+    if let Some(p) = std::env::var_os("FREEFALL_OVERLAY_SOCK") {
+        return Some(PathBuf::from(p));
+    }
     std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("freefall-overlay.sock"))
 }
 

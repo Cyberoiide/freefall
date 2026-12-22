@@ -573,7 +573,7 @@ class Overlay(Gtk.Window):
 
 
 def main():
-    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "freefall-overlay.sock")
+    path = os.environ.get("FREEFALL_OVERLAY_SOCK") or os.path.join(os.environ["XDG_RUNTIME_DIR"], "freefall-overlay.sock")
     try:
         os.unlink(path)
     except FileNotFoundError:
