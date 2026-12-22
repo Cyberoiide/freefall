@@ -11,15 +11,16 @@ $XDG_RUNTIME_DIR/freefall-overlay.sock:
   talk {on}, level {db}, task {state,title}, label {label}, say {text},
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
   scroll, open {target}, stopped, confirm {id,summary,seconds},
-  confirm-done {id,approved}.
+  confirm-done {id,approved}, pointer {x,y}.
 
 A confirmation shows the Mac's confirm pill (BuddyViews.ConfirmPill) in
 place of the state pill. The overlay takes no clicks: the user answers with
 the confirm keys (freefall.sway), and the client decides yes, no and time-out.
 
-Wayland gives no global pointer position, so where the Mac companion follows
-the pointer, this one rests where the agent last put the pointer, and at a
-dock (bottom right) when idle.
+Wayland gives no global pointer position. With the input relay (MYS-408)
+the client sends pointer {x,y}, an estimate from your mouse's motion, and the
+companion follows it with the Mac's spring. Without it, the companion rests
+where the agent last put the pointer, and at a dock (bottom right) when idle.
 """
 
 import json
@@ -195,6 +196,7 @@ class Buddy:
         self.talking = False
         self.raw, self.level = 0.0, 0.0
         self.pointer = None
+        self.live = False  # pointer events arrive (the input relay runs)
         self.tip = None
         self.v = (0.0, 0.0)
         self.flight = None
@@ -259,6 +261,9 @@ class Buddy:
         elif kind == "stopped":
             self.flight = None
             self.set_state("paused", "Stopped")
+        elif kind == "pointer":
+            self.pointer = (float(ev["x"]), float(ev["y"]))
+            self.live = True
         elif kind in ("move", "click"):
             self.set_state("working")
             self.fly(ev["x"], ev["y"], kind == "click")
@@ -290,7 +295,8 @@ class Buddy:
         self.level += (self.raw - self.level) * (1 - math.exp(-dt / tau))
         if self.state in ("done", "error", "paused") and now - self.changed > 4:
             self.set_state("idle")
-            self.pointer = self.dock()
+            if not self.live:
+                self.pointer = self.dock()
         self.tilt, self.scale = 0.0, 1.0
         if self.flight:
             pos, self.tilt, self.scale, u = self.flight.at(now)
@@ -640,7 +646,7 @@ class Overlay(Gtk.Window):
 
     def on_size(self, _w, alloc):
         self.buddy.w, self.buddy.h = alloc.width, alloc.height
-        if self.buddy.state == "idle" and not self.buddy.flight:
+        if self.buddy.state == "idle" and not self.buddy.flight and not self.buddy.live:
             self.buddy.pointer = self.buddy.dock()
 
     def on_draw(self, _w, cr):

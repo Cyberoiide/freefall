@@ -37,5 +37,13 @@ impl Sink {
 /// The session's `notify` hook.
 pub fn notifier() -> Option<Box<dyn FnMut(serde_json::Value) -> bool>> {
     let sink = Sink::new()?;
-    Some(Box::new(move |v| sink.send(&v)))
+    Some(Box::new(move |v| {
+        // The agent put the pointer there: the takeover estimate follows (MYS-408).
+        if matches!(v["ev"].as_str(), Some("move" | "click"))
+            && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+        {
+            crate::takeover::anchor(x, y);
+        }
+        sink.send(&v)
+    }))
 }

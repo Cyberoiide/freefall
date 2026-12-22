@@ -1,0 +1,11 @@
+# Fork (MYS-408): the input relay's socket. Only @USER@ can open it.
+[Unit]
+Description=Freefall input relay socket
+
+[Socket]
+ListenStream=/run/freefall-input.sock
+SocketUser=@USER@
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,31 @@
+# Fork (MYS-408): reads /dev/input and tells the Freefall client only that the
+# mouse moved, a button or key went down (Esc or not), or a wheel turned.
+# Never which key. Its own throwaway user is the only one in the input group.
+[Unit]
+Description=Freefall input relay (takeover on Wayland)
+Requires=freefall-input.socket
+
+[Service]
+ExecStart=/usr/local/libexec/freefall-input-relay
+DynamicUser=yes
+SupplementaryGroups=input
+DevicePolicy=closed
+DeviceAllow=char-input r
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+Restart=on-failure

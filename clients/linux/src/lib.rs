@@ -38,6 +38,7 @@ pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
+pub mod takeover;
 pub mod target;
 pub mod windows;
 
@@ -179,6 +180,8 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
     if a.fake {
         // The fixture screen, the real FIFO and microphone: tests the voice path.
         let (monitor, tx) = ChannelMonitor::new();
+        #[cfg(target_os = "linux")]
+        takeover::start(tx.clone());
         control::start(tx, controls_tx, live)?;
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         let mut hooks = RunHooks::fake();
@@ -398,6 +401,8 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
+                // Your mouse and keys take over, through the input relay.
+                crate::takeover::start(tx.clone());
                 // No bound stop shortcut means no monitor: acting modes are refused.
                 // No bound stop shortcut means no monitor: acting modes are
                 // refused, unless --listen's stop key (sway's bindsym) is there.
