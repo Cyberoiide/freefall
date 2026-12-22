@@ -45,6 +45,8 @@ pub mod windows;
 
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub mod grim;
 #[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -464,6 +466,9 @@ mod linux {
         fd: zbus::zvariant::OwnedFd,
         stream: &crate::portal::Stream,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
+        if let Some(frames) = crate::grim::GrimFrames::start(stream) {
+            return Ok(Box::new(frames));
+        }
         Ok(Box::new(pw::PipeWireFrames::start(fd, stream)?))
     }
 

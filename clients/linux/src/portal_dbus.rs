@@ -358,6 +358,10 @@ pub struct RawFrame {
 
 pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
+
+    fn size(&self) -> Option<[u32; 2]> {
+        self.latest().map(|f| [f.width, f.height])
+    }
 }
 
 /// Capture over a portal stream.
@@ -378,7 +382,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.frames.size()
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
