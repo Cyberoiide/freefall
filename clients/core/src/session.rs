@@ -223,6 +223,7 @@ pub struct Client<T: Transport> {
     /// Fork: what the session does, for an on-screen overlay (JSON events:
     /// move, click, type, key, scroll, open, say, task, label, error, stopped,
     /// confirm, confirm-done). Returns whether the event reached the overlay.
+    pub notify: Option<Box<dyn FnMut(Value) -> bool>>,
     /// Fork: in drive mode, how long the pointer's target shows before the
     /// input goes out, so the overlay's companion flies there first.
     pub fly_ms: u64,

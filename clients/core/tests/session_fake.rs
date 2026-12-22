@@ -819,7 +819,10 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     // other scheme is refused before anything is planned.
     let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = told.clone();
-    c.notify = Some(Box::new(move |v| sink.borrow_mut().push(v)));
+    c.notify = Some(Box::new(move |v| {
+        sink.borrow_mut().push(v);
+        true
+    }));
     let r = command(&mut brain, &mut c, open("https://example.com", "dry-run"));
     assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
     assert_eq!(
