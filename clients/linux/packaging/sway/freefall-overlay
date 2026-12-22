@@ -516,7 +516,9 @@ class Buddy:
         w = rest + sw
         my += (h - 34) / 2  # a taller pill grows down, away from the body
         # Centred under the body, kept on screen (the dock is near the edge).
-        x, y = min(max(16, mx - w / 2), self.w - 16 - w), my - h / 2
+        x = min(max(16, mx - w / 2), self.w - 16 - w)
+        y = min(max(16, my - h / 2), self.h - 16 - h)
+        my = y + h / 2
         surface(cr, lambda: rounded(cr, x, y, w, h, 17))
         # The ring: track, then what is left, from 12 o'clock clockwise.
         rx, ry = x + pad + ring / 2, my

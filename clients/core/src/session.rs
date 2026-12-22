@@ -103,6 +103,10 @@ pub const CONFIRM_MAX_S: f64 = 10.0;
 /// the agent pressed, never approves.
 pub const CONFIRM_SETTLE: Duration = Duration::from_millis(500);
 
+/// A longer summary is answered no without asking: the overlay could not
+/// show all of what a yes approves (it fits ~6 lines of ~200 characters).
+pub const CONFIRM_MAX_SUMMARY: usize = 400;
+
 /// A `confirm.request` the user has not answered yet (policy `Ask`).
 struct PendingConfirm {
     id: String,
@@ -560,6 +564,8 @@ impl<T: Transport> Client<T> {
                 if !shown {
                     // No overlay took it: nobody can see what a yes would approve.
                     self.finish_confirm(false, "no overlay to show it")?;
+                } else if r.summary.chars().count() > CONFIRM_MAX_SUMMARY {
+                    self.finish_confirm(false, "too long to show in full")?;
                 }
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -1204,6 +1210,15 @@ mod tests {
         c.agent_posted();
         assert_eq!(reply(&mut brain), Some(false));
         assert_eq!(kinds(&told), ["confirm", "confirm-done"]);
+
+        // Too long to show whole.
+        let (mut c, mut brain, _) = asking();
+        let long = json!({"confirm_id": "k_1", "summary": "x".repeat(CONFIRM_MAX_SUMMARY + 1), "countdown_s": 5.0});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &long))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(reply(&mut brain), Some(false));
 
         // The overlay did not get the question: nobody saw it.
         let (mut c, mut brain, _) = asking();
