@@ -52,7 +52,7 @@ def test_anthropic_stream(mock, monkeypatch):
     seen = mock(
         lambda r: sse(
             [
-                {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+                {"type": "message_start", "message": {"usage": {"input_tokens": 12, "cache_read_input_tokens": 900}}},
                 {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 1 "}},
                 {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "2\n"}},
                 {"type": "message_delta", "usage": {"output_tokens": 4}},
@@ -68,6 +68,17 @@ def test_anthropic_stream(mock, monkeypatch):
     assert body["stream"] is True
     assert body["messages"][0]["content"][0]["type"] == "image"
     assert p.timing.input_tokens == 12 and p.timing.first_token_at is not None
+    assert p.timing.cache_read_tokens == 900
+    # Haiku 5.5 thinks by default: a planner line does not need it.
+    assert body["thinking"] == {"type": "disabled"}
+
+
+def test_anthropic_thinking_off_only_where_it_is_on_by_default():
+    from freefall.providers.anthropic import thinking_off
+
+    assert thinking_off("central/bedrock/global.anthropic.claude-sonnet-5-5") == {"type": "between_tools"}
+    assert thinking_off("central/litellm/bedrock-haiku-5.5") == {"type": "disabled"}
+    assert thinking_off("claude-haiku-4-5") is None and thinking_off("claude-opus-5-5") is None
 
 
 def test_gemini_stream(mock, monkeypatch):

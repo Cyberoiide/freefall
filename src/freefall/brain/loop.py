@@ -493,6 +493,9 @@ class Brain:
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        # Set by the session that planned this task before the user finished:
+        # no command runs until it is set.
+        self.release: asyncio.Event | None = None
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -1822,6 +1825,8 @@ class Brain:
                 if item is None:
                     return
                 cmd, timing, assessment, plan = item
+                if self.release is not None:
+                    await self.release.wait()  # planned before the request was confirmed (server/session.py)
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
@@ -1989,6 +1994,8 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cache_read_tokens=getattr(pt, "cache_read_tokens", None),
+            cache_write_tokens=getattr(pt, "cache_write_tokens", None),
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,

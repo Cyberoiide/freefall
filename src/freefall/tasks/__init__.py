@@ -105,6 +105,13 @@ class TaskStore:
         self.log("task_done", "", task_id)
         return self.get(task_id)
 
+    def remove(self, task_id: int) -> None:
+        """Forget a task that never showed (a request planned early, then not confirmed)."""
+        with self.db:
+            self.db.execute("DELETE FROM notes WHERE task_id=?", (task_id,))
+            self.db.execute("DELETE FROM history WHERE task_id=?", (task_id,))
+            self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
     def get(self, task_id: int) -> Task | None:
         r = self.db.execute("SELECT id, title, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         return self._row(r) if r else None

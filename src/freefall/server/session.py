@@ -10,7 +10,7 @@ import unicodedata
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from io import BytesIO
 
 from PIL import Image
@@ -60,6 +60,24 @@ MAX_MEMORY_CHARS = 2000
 
 class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
+
+
+@dataclass
+class Speculation:
+    """A spoken request planned in the pause before input.audio.end."""
+
+    text: str
+    run: int  # the early transcription it came from (EarlyTranscriber.current)
+    release: asyncio.Event  # set: the user said nothing more, the task may show and act
+    starter: asyncio.Task | None = None
+    job: asyncio.Task | None = None
+    task_id: int | None = None
+    started: float = field(default_factory=time.monotonic)
+
+
+# An early plan older than this is planned again: its safety verdicts and
+# targets were for the screen then (dispatch.stale trusts a frame this long).
+SPEC_MAX_AGE_S = 1.5
 
 
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
@@ -313,8 +331,11 @@ class Session:
         self.transcription = None
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
-        # It only transcribes: nothing is planned or run before the release.
+        # Its transcript may start planning before the release (Speculation):
+        # nothing shows or runs until the release confirms it.
         self.early = None
+        self.spec = None
+        self.spec_sent = False
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -609,6 +630,7 @@ class Session:
         if self.early is not None:
             self.early.cancel()
             self.early = None
+        self.cancel_spec()
 
     def feed_early(self, payload):
         if self.early is None:
@@ -616,9 +638,63 @@ class Session:
                 if not early_enabled(self.cfg):
                     return
                 self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early.on_text = lambda text, run, e=self.early: self.early_text(e, text, run)
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
+        if self.spec is not None and not self.early.current(self.spec.run):
+            self.cancel_spec()  # they went on talking: that request was not the whole one
+
+    def early_text(self, early, text, run):
+        """An early transcript that covers all that was said so far: start
+        planning it now, held until input.audio.end confirms the same words
+        (listen). Instant commands, routines and stop words need no head start."""
+        text = clean_transcript(text)
+        if (
+            early is not self.early
+            or not self.cfg.plan_early
+            or self.spec is not None
+            or not text
+            or is_stop(text)
+            or self.turn_busy()
+            or (self.transcription and not self.transcription.done())
+            or self.guard_tripped()
+            or self.frame_hold() is not None
+        ):
+            return
+        spec = self.spec = Speculation(text, run, asyncio.Event())
+        spec.starter = asyncio.get_running_loop().create_task(self._speculate(spec))
+
+    async def _speculate(self, spec):
+        try:
+            started = await self.start(spec.text, user=True, release=spec.release)
+        except Exception:
+            started = None  # the confirmed request reports any error the usual way
+        if started is None:
+            if self.spec is spec:
+                self.spec = None
+            return
+        spec.job, spec.task_id = self.job, self.current
+        self.spec_sent = True  # this recording's words and screen went to the planner
+        if self.telemetry:
+            self.telemetry.event("spec_start", task_id=spec.task_id)
+
+    def cancel_spec(self):
+        """Drop the request planned in the pause; its job forgets its task (plan)."""
+        spec, self.spec = self.spec, None
+        if spec is None:
+            return None
+        spec.starter.cancel()
+        if spec.job is not None:
+            spec.job.cancel()
+        if self.telemetry:
+            self.telemetry.event("spec_dropped", task_id=spec.task_id)
+        return spec
+
+    async def drop_spec(self):
+        spec = self.cancel_spec()
+        if spec is not None:
+            await asyncio.gather(spec.starter, *([spec.job] if spec.job else []), return_exceptions=True)
 
     async def transcribe(self, pcm: bytes) -> str:
         """The configured speech-to-text. When it cannot transcribe (no key,
@@ -661,9 +737,15 @@ class Session:
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+            if self.telemetry and transcript is None:
+                self.telemetry.event("transcribed", early=early is not None and early.stats.used > 0)
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
+            if self.spec is not None:
+                if await self.confirm_spec(text):
+                    return
+                await self.drop_spec()  # other words in the end: plan those instead
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
@@ -718,6 +800,21 @@ class Session:
                 fallback=failure is None,  # only when transcription itself failed
             )
 
+    async def confirm_spec(self, text) -> bool:
+        """The request is over and its words are those planned early: let that
+        task show and act. False when it must be planned again (or not at all)."""
+        spec = self.spec
+        if spec.text != text or self.guard_tripped() or time.monotonic() - spec.started > SPEC_MAX_AGE_S:
+            return False
+        await asyncio.gather(spec.starter, return_exceptions=True)
+        if self.spec is not spec or spec.job is None or spec.job.done() or self.current != spec.task_id:
+            return False
+        self.spec = None
+        spec.release.set()
+        if self.telemetry:
+            self.telemetry.event("spec_used", task_id=spec.task_id)
+        return True
+
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
         shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log.
@@ -767,13 +864,16 @@ class Session:
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
             case "input.audio.end":
+                sent, self.spec_sent = self.spec_sent, False
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
+                    # plan_early may have planned a pause in it: then the planner saw it, nothing ran.
+                    nothing = "Nothing ran." if sent else "Nothing was sent."
                     await self.audio_error(
                         f"Over {MAX_TALK_S} s. Say it in parts.",
                         f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
-                        "time. Nothing was sent. Say it in shorter parts, or type it.",
+                        f"time. {nothing} Say it in shorter parts, or type it.",
                     )
                     return
                 # Both are ordinary at the talk keys, not protocol errors: a
@@ -789,6 +889,10 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
+                if self.telemetry:
+                    self.telemetry.event(
+                        "audio_end", audio_ms=len(self.audio) * 1000 // 48000, wall=round(time.time(), 3)
+                    )
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
@@ -1100,6 +1204,7 @@ class Session:
         new request is its answer, so nothing needs stopping then. Live, MCP
         and Insert keep refusing while busy: they are not the user changing
         their mind."""
+        await self.drop_spec()  # planned early, never shown: nothing to stop
         if self.turn_busy():
             log(f"new request replaces task {self.current}")
             # The user may already be talking again: keep that recording whole.
@@ -1114,10 +1219,16 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, release=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
-        remember them. Live delegation, MCP clients and model-added tasks are not."""
+        remember them. Live delegation, MCP clients and model-added tasks are not.
+
+        release: plan now, show and run nothing until it is set (a spoken
+        request planned in the pause before input.audio.end). Returns None,
+        starting nothing, for what is not planned by the model."""
+        if release is None and self.spec is not None:
+            await self.drop_spec()  # another request came first: the early one never was
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1125,6 +1236,8 @@ class Session:
         routine = None
         if user and key is None and provider is None:
             routine = routines.match(self.routines, text)
+            if routine and release is not None:
+                return None
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
@@ -1141,6 +1254,8 @@ class Session:
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
+                if release is not None:
+                    return None
                 return self.start_instant(text, intent, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
@@ -1164,7 +1279,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.job = asyncio.create_task(self.plan(b, t, routine, release))
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1245,16 +1360,38 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, release=None):
         candidate = None
+        early_run = None
+        if release is not None:
+            # Planned before the user finished: the model works now, but no
+            # command runs (b.release) and nothing shows until listen() sets
+            # `release`. Cancelled before that, the task never existed.
+            b.release = release
+            self.planning = b
+            early_run = asyncio.create_task(b.run(t.title))
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                early_run.cancel()
+                await asyncio.gather(early_run, return_exceptions=True)
+                self.planning = None
+                if self.current == t.id:
+                    self.current = None
+                self.user_tasks.discard(t.id)
+                self.tasks.remove(t.id)
+                raise
         try:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
-                await self.fresh(allow_held=True)
+                if early_run is None:
+                    await self.fresh(allow_held=True)
                 self.planning = b
                 try:
-                    if routine is None:
+                    if early_run is not None:
+                        result = await early_run
+                    elif routine is None:
                         result = await b.run(t.title)
                     else:
                         result = await routines.replay(b, routine)

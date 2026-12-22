@@ -91,6 +91,9 @@ class EarlyTranscriber:
     after_min_db: float = SILENCE_DBFS + 3.0  # ... or at most this loud
     noise_db: float = -60.0
     stats: EarlyStats = field(default_factory=EarlyStats)
+    # Called with (transcript, run number) when an early run finishes while it
+    # still covers everything said: the session may start planning on it.
+    on_text: Callable[[str, int], None] | None = None
     _heard: bool = False
     _silent: int = 0  # samples of quiet since the last voiced window
     _snap_len: int | None = None  # bytes of the recording the running transcription covers
@@ -152,6 +155,19 @@ class EarlyTranscriber:
         self._valid = True
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        if self.on_text is not None:
+            self._task.add_done_callback(lambda task, n=self.stats.started: self._ready(task, n))
+
+    def current(self, run: int) -> bool:
+        """Whether early run number `run` still covers everything said."""
+        return self._valid and self.stats.started == run
+
+    def _ready(self, task: asyncio.Task, run: int) -> None:
+        if task is not self._task or not self.current(run) or task.cancelled() or task.exception() is not None:
+            return  # superseded or failed: take() decides at the end as before
+        text = task.result()
+        if (text or "").strip() and self.on_text is not None:
+            self.on_text(text, run)
 
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.
