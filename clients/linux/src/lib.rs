@@ -406,7 +406,8 @@ mod linux {
                 // restore token and AlwaysAllow match and no dialog shows.
                 let remote = mode == Mode::Drive || (fifo.is_some() && mode == Mode::Guide);
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), remote)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
+                let fd = session.fd.take().ok_or("no PipeWire remote")?;
+                let frames = frame_source(fd, &session)?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
@@ -464,18 +465,18 @@ mod linux {
     #[cfg(feature = "pipewire")]
     fn frame_source(
         fd: zbus::zvariant::OwnedFd,
-        stream: &crate::portal::Stream,
+        session: &portal_dbus::PortalSession,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        if let Some(frames) = crate::grim::GrimFrames::start(stream) {
+        if let Some(frames) = crate::grim::GrimFrames::start(&session.stream, Box::new(session.open_check())) {
             return Ok(Box::new(frames));
         }
-        Ok(Box::new(pw::PipeWireFrames::start(fd, stream)?))
+        Ok(Box::new(pw::PipeWireFrames::start(fd, &session.stream)?))
     }
 
     #[cfg(not(feature = "pipewire"))]
     fn frame_source(
         _fd: zbus::zvariant::OwnedFd,
-        _stream: &crate::portal::Stream,
+        _session: &portal_dbus::PortalSession,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }
