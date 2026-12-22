@@ -214,8 +214,6 @@ class Buddy:
         if state != self.state:
             self.prev, self.state, self.changed = self.state, state, now
         self.text = text if text is not None else STATES_WORD.get(state, "")
-        if state != "waiting":
-            self.confirm = None  # the client answers no when the task moves on
         if state == "done":
             self.burst = now
         if state == "error":
@@ -501,19 +499,25 @@ class Buddy:
         remaining = max(0.0, c["total"] - (now - c["start"]))
         secs = math.ceil(remaining)
         num, nw, nh = layout(cr, str(secs), 11, Pango.Weight.SEMIBOLD, font=MONO)
-        summ, sw, sh = layout(cr, c["summary"] or "Continue", 12, Pango.Weight.SEMIBOLD, width=420, lines=1)
-        sw = min(sw, 420)
         inn, iw, ih = layout(cr, "in %d s" % secs, 12)
         can, cw, chh = layout(cr, "Cancel", 12, Pango.Weight.SEMIBOLD)
         nowl, ow, oh = layout(cr, "Now", 12, Pango.Weight.SEMIBOLD)
-        ring, gap, pad, h = 22, 8, 6, 34
+        ring, gap, pad = 22, 8, 6
         # Width fixed by the widest "in N s" of this countdown, so the pill
         # does not shrink every second (SwiftUI: monospaced digits).
         iw = max(iw, layout(cr, "in %d s" % math.ceil(c["total"]), 12)[1])
-        w = pad + ring + gap + sw + gap + iw + gap + 0.5 + gap + (cw + 18) + gap + (ow + 18) + pad
+        rest = pad + ring + gap + gap + iw + gap + 0.5 + gap + (cw + 18) + gap + (ow + 18) + pad
+        # One line as on the Mac when it fits; else wrapped, never cut: the
+        # user approves what this says (up to 6 lines, then ellipsized).
+        room = max(200, self.w - 32 - rest)
+        summ, sw, sh = layout(cr, c["summary"] or "Continue", 12, Pango.Weight.SEMIBOLD, width=room, lines=6)
+        sw = min(sw, room)
+        h = max(34, sh + 12)
+        w = rest + sw
+        my += (h - 34) / 2  # a taller pill grows down, away from the body
         # Centred under the body, kept on screen (the dock is near the edge).
         x, y = min(max(16, mx - w / 2), self.w - 16 - w), my - h / 2
-        surface(cr, lambda: rounded(cr, x, y, w, h, h / 2))
+        surface(cr, lambda: rounded(cr, x, y, w, h, 17))
         # The ring: track, then what is left, from 12 o'clock clockwise.
         rx, ry = x + pad + ring / 2, my
         cr.new_path()

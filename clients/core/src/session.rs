@@ -122,6 +122,17 @@ fn confirm_wait(requested: f64) -> f64 {
     asked.min(CONFIRM_MAX_S)
 }
 
+/// Typed text that could answer a confirmation later (a shell line that
+/// writes the control FIFO after a sleep): the agent never types it.
+/// shortcut: a word list, not provenance; a key the user's hand pressed
+/// (evdev) is the real fix (MYS-407 follow-up).
+fn names_confirm_keys(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["freefall.ctl", "confirm-yes", "freefall_ctl"]
+        .iter()
+        .any(|w| t.contains(w))
+}
+
 struct InputRefusal {
     cmd_id: String,
     hint: &'static str,
@@ -183,8 +194,8 @@ pub struct Client<T: Transport> {
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// Fork: what the session does, for an on-screen overlay (JSON events:
-    /// move, click, type, key, scroll, open, say, task, label, error, stopped).
-    pub notify: Option<Box<dyn FnMut(Value)>>,
+    /// move, click, type, key, scroll, open, say, task, label, error, stopped,
+    /// confirm, confirm-done). Returns whether the event reached the overlay.
     /// Fork: in drive mode, how long the pointer's target shows before the
     /// input goes out, so the overlay's companion flies there first.
     pub fly_ms: u64,
@@ -229,9 +240,17 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn tell(&mut self, v: Value) {
-        if let Some(n) = self.notify.as_mut() {
-            n(v);
+    /// Whether the overlay got `v`.
+    fn tell(&mut self, v: Value) -> bool {
+        self.notify.as_mut().is_some_and(|n| n(v))
+    }
+
+    /// The agent posted input. A question still on screen is answered no:
+    /// a yes after this could be the agent's own key.
+    fn agent_posted(&mut self) {
+        self.last_post = Some(Instant::now());
+        if let Err(e) = self.finish_confirm(false, "the agent acted while asking") {
+            self.log.push(format!("confirm reply failed: {e}"));
         }
     }
 
@@ -536,7 +555,12 @@ impl<T: Transport> Client<T> {
                     deadline: now + Duration::from_secs_f64(seconds),
                 });
                 self.log.push(format!("confirm asked ({seconds} s): {}", r.summary));
-                self.tell(json!({ "ev": "confirm", "id": r.confirm_id, "summary": r.summary, "seconds": seconds }));
+                let shown =
+                    self.tell(json!({ "ev": "confirm", "id": r.confirm_id, "summary": r.summary, "seconds": seconds }));
+                if !shown {
+                    // No overlay took it: nobody can see what a yes would approve.
+                    self.finish_confirm(false, "no overlay to show it")?;
+                }
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -641,6 +665,11 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Type { text } | Line::TypeElement { text, .. } = &line
+            && names_confirm_keys(text)
+        {
+            return Err("bad_command: the agent never types Freefall's own controls".into());
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -674,7 +703,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         let posted = self.b.input.post(&events, self.cfg.mode, target);
-        self.last_post = Some(Instant::now());
+        self.agent_posted();
         match posted {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -870,7 +899,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
         let acted = self.b.ax.act(target, &current, &action);
-        self.last_post = Some(Instant::now());
+        self.agent_posted();
         let via = acted?;
         Ok(json!({ "via": via, "element": read_back }))
     }
@@ -919,16 +948,19 @@ impl<T: Transport> Client<T> {
     }
 
     /// Fork (MYS-407): the user's answer to the pending confirmation (the
-    /// confirm keys). A yes in the first [`CONFIRM_SETTLE`] of the question,
-    /// or that soon after the agent's own input, is ignored: the question
-    /// stays. A no always counts. Returns whether a reply went out.
-    pub fn answer_confirm(&mut self, approved: bool) -> Result<bool, String> {
+    /// confirm keys), `at` when the key arrived. A yes from before the
+    /// question or its first [`CONFIRM_SETTLE`], or that soon after the
+    /// agent's own input, is ignored: the question stays. A no always
+    /// counts; nothing counts after the countdown. Returns whether a reply
+    /// went out.
+    pub fn answer_confirm(&mut self, approved: bool, at: Instant) -> Result<bool, String> {
+        self.expire_confirm()?;
         let Some(c) = &self.confirm else {
             return Ok(false);
         };
         if approved {
-            let early = c.shown.elapsed() < CONFIRM_SETTLE;
-            let agent = self.last_post.is_some_and(|t| t.elapsed() < CONFIRM_SETTLE);
+            let early = at < c.shown + CONFIRM_SETTLE;
+            let agent = self.last_post.is_some_and(|t| at < t + CONFIRM_SETTLE);
             if early || agent {
                 let why = if early {
                     "too soon after the question"
@@ -1040,7 +1072,10 @@ mod tests {
         let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
         let told: Told = Rc::default();
         let sink = told.clone();
-        c.notify = Some(Box::new(move |v| sink.borrow_mut().push(v)));
+        c.notify = Some(Box::new(move |v| {
+            sink.borrow_mut().push(v);
+            true
+        }));
         let created = json!({"session": "s_1", "brain": "test"});
         brain
             .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
@@ -1086,20 +1121,23 @@ mod tests {
         assert_eq!(shown["ev"], "confirm");
         assert_eq!(shown["summary"], "Send the email");
         assert_eq!(shown["seconds"], CONFIRM_MAX_S, "the brain's 60 s is capped");
-        // A yes already on its way when the question shows does not count.
-        assert_eq!(c.answer_confirm(true), Ok(false));
+        // A yes already on its way when the question shows does not count,
+        // even when it is read later.
+        let before = Instant::now() - Duration::from_millis(10);
+        assert_eq!(c.answer_confirm(true, Instant::now()), Ok(false));
         assert!(c.confirm_pending());
         std::thread::sleep(CONFIRM_SETTLE + Duration::from_millis(50));
+        assert_eq!(c.answer_confirm(true, before), Ok(false));
         // Nor one right after the agent's own input (it may have pressed the key).
         c.last_post = Some(Instant::now());
-        assert_eq!(c.answer_confirm(true), Ok(false));
+        assert_eq!(c.answer_confirm(true, Instant::now()), Ok(false));
         c.last_post = None;
-        assert_eq!(c.answer_confirm(true), Ok(true));
+        assert_eq!(c.answer_confirm(true, Instant::now()), Ok(true));
         assert_eq!(reply(&mut brain), Some(true));
         assert!(!c.confirm_pending());
         assert_eq!(kinds(&told), ["confirm", "confirm-done"]);
         assert_eq!(told.borrow()[1]["approved"], true);
-        assert_eq!(c.answer_confirm(true), Ok(false), "answered once");
+        assert_eq!(c.answer_confirm(true, Instant::now()), Ok(false), "answered once");
     }
 
     #[test]
@@ -1107,7 +1145,7 @@ mod tests {
         let (mut c, mut brain, told) = asking();
         ask(&mut c, &mut brain, 5.0);
         assert_eq!(told.borrow()[0]["seconds"], 5.0);
-        assert_eq!(c.answer_confirm(false), Ok(true));
+        assert_eq!(c.answer_confirm(false, Instant::now()), Ok(true));
         assert_eq!(reply(&mut brain), Some(false));
         assert_eq!(told.borrow()[1]["approved"], false);
     }
@@ -1157,6 +1195,38 @@ mod tests {
             .unwrap();
         c.pump(Duration::from_secs(1)).unwrap();
         assert_eq!(reply(&mut brain), Some(false));
+    }
+
+    #[test]
+    fn the_agent_acting_or_no_overlay_answers_no() {
+        let (mut c, mut brain, told) = asking();
+        ask(&mut c, &mut brain, 10.0);
+        c.agent_posted();
+        assert_eq!(reply(&mut brain), Some(false));
+        assert_eq!(kinds(&told), ["confirm", "confirm-done"]);
+
+        // The overlay did not get the question: nobody saw it.
+        let (mut c, mut brain, _) = asking();
+        c.notify = Some(Box::new(|_| false));
+        ask(&mut c, &mut brain, 10.0);
+        assert_eq!(reply(&mut brain), Some(false));
+        assert!(!c.confirm_pending());
+    }
+
+    #[test]
+    fn the_agent_never_types_the_confirm_controls() {
+        assert!(names_confirm_keys(
+            "sleep 5; echo confirm-yes > $XDG_RUNTIME_DIR/freefall.ctl"
+        ));
+        assert!(names_confirm_keys("echo CONFIRM-YES >> /run/user/1000/x"));
+        assert!(!names_confirm_keys("confirm the order"));
+        let (mut c, _brain, _) = asking();
+        let cmd = WireCommand {
+            cmd_id: "c_1".into(),
+            line: r#"type "echo confirm-yes > /run/user/1000/freefall.ctl""#.into(),
+            ..serde_json::from_value(json!({"cmd_id": "c_1", "line": "wait 1"})).unwrap()
+        };
+        assert!(c.run(&cmd).unwrap_err().contains("never types"));
     }
 
     #[test]

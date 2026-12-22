@@ -28,13 +28,14 @@ impl Sink {
         })
     }
 
-    pub fn send(&self, v: &serde_json::Value) {
-        let _ = self.sock.send_to(v.to_string().as_bytes(), &self.path);
+    /// Whether an overlay took it (false: none is listening).
+    pub fn send(&self, v: &serde_json::Value) -> bool {
+        self.sock.send_to(v.to_string().as_bytes(), &self.path).is_ok()
     }
 }
 
 /// The session's `notify` hook.
-pub fn notifier() -> Option<Box<dyn FnMut(serde_json::Value)>> {
+pub fn notifier() -> Option<Box<dyn FnMut(serde_json::Value) -> bool>> {
     let sink = Sink::new()?;
     Some(Box::new(move |v| sink.send(&v)))
 }

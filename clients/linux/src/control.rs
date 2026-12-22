@@ -122,7 +122,10 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                     }
                     // Live mode asks too: these work in both.
                     Some(c @ (Ctl::ConfirmYes | Ctl::ConfirmNo)) => {
-                        if controls.send(Control::Confirm(c == Ctl::ConfirmYes)).is_err() {
+                        if controls
+                            .send(Control::Confirm(c == Ctl::ConfirmYes, Instant::now()))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -227,9 +230,15 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         let out = talk.chunk(&buf[..n], wanted);
         if let Some(o) = &overlay {
             match (was_on, talk.on.is_some()) {
-                (false, true) => o.send(&serde_json::json!({ "ev": "talk", "on": true })),
-                (true, false) => o.send(&serde_json::json!({ "ev": "talk", "on": false })),
-                (true, true) => o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) })),
+                (false, true) => {
+                    o.send(&serde_json::json!({ "ev": "talk", "on": true }));
+                }
+                (true, false) => {
+                    o.send(&serde_json::json!({ "ev": "talk", "on": false }));
+                }
+                (true, true) => {
+                    o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) }));
+                }
                 _ => {}
             }
         }

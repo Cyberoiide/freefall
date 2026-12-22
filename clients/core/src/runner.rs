@@ -320,8 +320,9 @@ pub enum Control {
     Audio(Vec<u8>),
     /// The push to talk ended: the brain transcribes it and acts.
     AudioEnd,
-    /// Fork (MYS-407): the user's answer to the confirmation on screen.
-    Confirm(bool),
+    /// Fork (MYS-407): the user's answer to the confirmation on screen,
+    /// and when the key arrived.
+    Confirm(bool, Instant),
 }
 
 /// How often a `--listen` session sends a frame: the brain sees the screen
@@ -340,7 +341,7 @@ pub fn run_listen(
     mut hooks: RunHooks,
     controls: std::sync::mpsc::Receiver<Control>,
     live: bool,
-    notify: Option<Box<dyn FnMut(serde_json::Value)>>,
+    notify: Option<Box<dyn FnMut(serde_json::Value) -> bool>>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     use std::sync::mpsc::TryRecvError;
@@ -393,7 +394,7 @@ pub fn run_listen(
                 Err(TryRecvError::Disconnected) => return Err("the control channel closed".into()),
             };
             // A stop lasts until the user asks for something new.
-            if c.stopped() && !matches!(control, Control::AudioEnd | Control::Confirm(_)) {
+            if c.stopped() && !matches!(control, Control::AudioEnd | Control::Confirm(..)) {
                 c.resume();
                 was_stopped = false;
                 output("resumed".into());
@@ -415,8 +416,8 @@ pub fn run_listen(
                     }
                     c.send_audio(&pcm)?;
                 }
-                Control::Confirm(yes) => {
-                    c.answer_confirm(yes)?;
+                Control::Confirm(yes, at) => {
+                    c.answer_confirm(yes, at)?;
                 }
                 Control::AudioEnd => {
                     talking = false;
