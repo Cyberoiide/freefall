@@ -96,6 +96,74 @@ pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
 
+pub const OPEN_SCHEME_REFUSED: &str = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
+pub const OPEN_INVALID_URL: &str = "open_invalid_url: check the address and encode spaces as %20";
+
+/// Fork: the link in an `open` target, the rules of the brain's
+/// `open_links.link_error` and the Mac's `OpenTarget.linkURL`. `Ok(None)`: no
+/// scheme, an app or folder name. Only http, https and mailto open; any other
+/// scheme is refused and never falls through to an app lookup.
+pub fn open_link(target: &str) -> Result<Option<&str>, String> {
+    let s = target.trim();
+    let Some((scheme, rest)) = s.split_once(':') else {
+        return Ok(None);
+    };
+    let mut c = scheme.chars();
+    if !(c.next().is_some_and(|c| c.is_ascii_alphabetic()) && c.all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)))
+    {
+        return Ok(None);
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    if !["http", "https", "mailto"].contains(&scheme.as_str()) {
+        return Err(OPEN_SCHEME_REFUSED.into());
+    }
+    let invalid = || Err(OPEN_INVALID_URL.to_string());
+    // ASCII only, no space or control character, every % a full escape that
+    // decodes to no control character.
+    let b = s.as_bytes();
+    if b.len() > MAX_OPEN_CHARS || !b.iter().all(|c| c.is_ascii_graphic() && !b"\\\"<>".contains(c)) {
+        return invalid();
+    }
+    for (i, _) in s.match_indices('%') {
+        match s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(v) if !v.is_ascii_control() => {}
+            _ => return invalid(),
+        }
+    }
+    if scheme == "mailto" {
+        // Only an address and ordinary draft fields, never mail-client options.
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let addr = path.split_once('@').filter(|(user, domain)| {
+            !user.is_empty()
+                && !user.contains(['@', '/', ':', ',', ';', '?', '&', '%'])
+                && !domain.is_empty()
+                && domain.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        });
+        let fields_ok = query.is_empty()
+            || query.split('&').all(|f| {
+                f.split_once('=')
+                    .is_some_and(|(k, _)| ["subject", "body"].contains(&k.to_ascii_lowercase().as_str()))
+            });
+        return if addr.is_some() && fields_ok && !rest.contains('#') {
+            Ok(Some(s))
+        } else {
+            invalid()
+        };
+    }
+    let Some(after) = rest.strip_prefix("//") else {
+        return invalid();
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    // shortcut: an IPv6 host ([::1]) is refused, add it if a planner sends one.
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+    let port_ok = !authority.contains(':')
+        || (port.bytes().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0));
+    if host.is_empty() || host.contains(['@', '%', '[']) || authority.contains('@') || !port_ok {
+        return invalid();
+    }
+    Ok(Some(s))
+}
+
 impl Line {
     pub fn is_element(&self) -> bool {
         matches!(
@@ -507,5 +575,59 @@ mod tests {
         }
         let long = format!("type \"{}\"", "a".repeat(MAX_TYPE_CHARS + 1));
         assert!(parse(&long).is_err());
+    }
+
+    #[test]
+    fn open_links_follow_the_brain_rules() {
+        let ok = |t: &str| assert_eq!(open_link(t), Ok(Some(t.trim())), "{t}");
+        let bad = |t: &str, e: &str| assert_eq!(open_link(t), Err(e.to_string()), "{t}");
+        for t in [
+            "https://example.com",
+            " HTTP://example.com:8080/a?b=c#d ",
+            "https://example.com/a%20b",
+            "mailto:me@example.com",
+            "mailto:me@example.com?subject=Hi&body=See%20you",
+        ] {
+            ok(t);
+        }
+        // Names stay names: the client looks for an installed app.
+        for t in ["Firefox", "visual studio code", "1:2", ""] {
+            assert_eq!(open_link(t), Ok(None), "{t}");
+        }
+        for t in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "slack://open",
+            "ftp://x.org",
+            "c:\\x",
+        ] {
+            bad(t, OPEN_SCHEME_REFUSED);
+        }
+        for t in [
+            "https://exa mple.com",
+            "https://example.com/\u{7}",
+            "https://example.com/%0a",
+            "https://example.com/%zz",
+            "https://example.com/é",
+            "https://user@example.com",
+            "https://example.com:0",
+            "https://example.com:",
+            "https://example.com:99999",
+            "https:example.com",
+            "https://",
+            "https://%65xample.com",
+            "mailto:me@example.com?cc=x@y.z",
+            "mailto:me@example.com?subject",
+            "mailto://me@example.com",
+            "mailto:a,b@example.com",
+            "mailto:me@example.com#x",
+            "mailto:",
+        ] {
+            bad(t, OPEN_INVALID_URL);
+        }
+        bad(
+            &format!("https://example.com/{}", "a".repeat(MAX_OPEN_CHARS)),
+            OPEN_INVALID_URL,
+        );
     }
 }

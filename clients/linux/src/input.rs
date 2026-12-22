@@ -250,25 +250,76 @@ pub fn desktop_entries() -> Vec<(String, String)> {
     out
 }
 
-/// Start the app through its desktop entry (`gtk-launch`): no shell, and
-/// only an installed app can start.
+/// What `open "name"` runs: `xdg-open` for a web or mail link (the scheme
+/// filter is `lines::open_link`), else `gtk-launch` for the installed app's
+/// desktop entry. `entries` is read only for an app.
+pub fn open_command(
+    name: &str,
+    entries: impl FnOnce() -> Vec<(String, String)>,
+) -> Result<(&'static str, String), String> {
+    if let Some(url) = freefall_client_core::lines::open_link(name)? {
+        return Ok(("xdg-open", url.to_string()));
+    }
+    let id = find_app(name, &entries()).ok_or_else(|| format!("bad_command: no installed app called {name:?}"))?;
+    Ok(("gtk-launch", id))
+}
+
+/// Start the app through its desktop entry, or the link in the default
+/// browser or mail client: no shell, one argument, only an installed app or
+/// an http, https or mailto link.
 pub fn launch_app(name: &str) -> Result<&'static str, String> {
-    let id =
-        find_app(name, &desktop_entries()).ok_or_else(|| format!("bad_command: no installed app called {name:?}"))?;
-    let mut child = std::process::Command::new("gtk-launch")
-        .arg(&id)
+    let (program, arg) = open_command(name, desktop_entries)?;
+    let mut child = std::process::Command::new(program)
+        .arg(&arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("gtk-launch: {e}"))?;
+        .map_err(|e| format!("{program}: {e}"))?;
     std::thread::spawn(move || child.wait());
-    Ok("desktop-entry")
+    Ok(if program == "xdg-open" {
+        "xdg-open"
+    } else {
+        "desktop-entry"
+    })
 }
 
 #[cfg(test)]
 mod open_tests {
-    use super::find_app;
+    use super::{find_app, open_command};
+
+    #[test]
+    fn links_go_to_xdg_open_and_names_to_desktop_entries() {
+        let apps = || vec![("org.mozilla.firefox".to_string(), "Firefox".to_string())];
+        let none = || -> Vec<(String, String)> { panic!("a link reads no desktop entries") };
+        assert_eq!(
+            open_command("https://example.com", none),
+            Ok(("xdg-open", "https://example.com".into()))
+        );
+        assert_eq!(
+            open_command(" mailto:me@example.com ", none),
+            Ok(("xdg-open", "mailto:me@example.com".into()))
+        );
+        assert_eq!(
+            open_command("firefox", apps),
+            Ok(("gtk-launch", "org.mozilla.firefox".into()))
+        );
+        assert!(
+            open_command("file:///etc/passwd", none)
+                .unwrap_err()
+                .starts_with("open_scheme_refused")
+        );
+        assert!(
+            open_command("https://a b.com", none)
+                .unwrap_err()
+                .starts_with("open_invalid_url")
+        );
+        assert!(
+            open_command("photoshop", apps)
+                .unwrap_err()
+                .contains("no installed app")
+        );
+    }
 
     #[test]
     fn apps_match_by_name_then_file_id_then_prefix() {

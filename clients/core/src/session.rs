@@ -155,7 +155,7 @@ pub struct Client<T: Transport> {
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// Fork: what the session does, for an on-screen overlay (JSON events:
-    /// move, click, type, key, scroll, say, task, label, error, stopped).
+    /// move, click, type, key, scroll, open, say, task, label, error, stopped).
     pub notify: Option<Box<dyn FnMut(Value)>>,
     /// Fork: in drive mode, how long the pointer's target shows before the
     /// input goes out, so the overlay's companion flies there first.
@@ -725,12 +725,15 @@ impl<T: Transport> Client<T> {
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
     fn open(&mut self, name: &str) -> Result<Value, String> {
+        // Fork: a refused scheme or a bad link never reaches an app lookup.
+        let link = crate::lines::open_link(name)?.is_some();
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
+            && (link || app(name) != app(target))
         {
             return Err("off_target_app".into());
         }
+        self.tell(json!({ "ev": "open", "target": name.trim() }));
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }

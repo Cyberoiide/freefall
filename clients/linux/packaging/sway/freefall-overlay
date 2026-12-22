@@ -10,7 +10,7 @@ Events come from freefall-linux --listen as JSON datagrams on
 $XDG_RUNTIME_DIR/freefall-overlay.sock:
   talk {on}, level {db}, task {state,title}, label {label}, say {text},
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
-  scroll, stopped.
+  scroll, open {target}, stopped.
 
 Wayland gives no global pointer position, so where the Mac companion follows
 the pointer, this one rests where the agent last put the pointer, and at a
@@ -260,6 +260,8 @@ class Buddy:
             self.set_state("working", short(ev.get("keys", ""), 28))
         elif kind == "scroll":
             self.set_state("working", "Scrolling")
+        elif kind == "open":
+            self.set_state("working", short("Opening %s" % ev.get("target", ""), 28))
 
     # ------------------------------------------------------------ the frame
     def step(self, now):

@@ -815,8 +815,25 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
     let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
     assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    // Fork: web and mail links are planned too and shown on the overlay; any
+    // other scheme is refused before anything is planned.
+    let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = told.clone();
+    c.notify = Some(Box::new(move |v| sink.borrow_mut().push(v)));
+    let r = command(&mut brain, &mut c, open("https://example.com", "dry-run"));
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    assert_eq!(
+        told.borrow().last(),
+        Some(&json!({"ev": "open", "target": "https://example.com"}))
+    );
+    let r = command(&mut brain, &mut c, open("file:///etc/passwd", "dry-run"));
+    assert!(r[0]["error"].as_str().unwrap().starts_with("open_scheme_refused"));
+    let opens = told.borrow().iter().filter(|v| v["ev"] == "open").count();
+    assert_eq!(opens, 1, "{:?}", told.borrow());
     let (mut c, mut brain, h) = session(Mode::Background, true);
     let r = command(&mut brain, &mut c, open("Notepad", "background"));
+    assert_eq!(r[0]["error"], json!("off_target_app"));
+    let r = command(&mut brain, &mut c, open("https://example.com", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
     assert_eq!(
