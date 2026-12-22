@@ -15,4 +15,4 @@ install -Dm644 "$ROOT/clients/linux/packaging/sway/freefall.sway" "$HOME/.config
 systemctl --user daemon-reload
 systemctl --user restart freefall-brain.service freefall-client.service
 swaymsg reload >/dev/null
-echo "installed: hold Super+Z and talk, Super+Escape stops. Logs: journalctl --user -fu freefall-client"
+echo "installed: press Super+Z and talk, it acts when you stop. Super+Escape stops. Logs: journalctl --user -fu freefall-client"

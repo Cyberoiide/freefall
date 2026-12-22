@@ -4,7 +4,7 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
 
 - `freefall-linux --listen --mode drive` keeps one session open. It takes request after request from a FIFO
   (`$XDG_RUNTIME_DIR/freefall.ctl`) and from the microphone (`pw-record`, with 300 ms kept from before the key press).
-- Hold **Super+Z** and talk; let go and it acts. **Super+Escape** stops everything (`freefall.sway`).
+- Press **Super+Z** and talk; it acts when you stop talking (or press Super+Z again). **Super+Escape** stops everything (`freefall.sway`).
   `echo 'text open firefox' > $XDG_RUNTIME_DIR/freefall.ctl` types a request.
 - `--live` streams the microphone all the time to a Live model (needs `GEMINI_API_KEY` or an OpenAI key).
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`

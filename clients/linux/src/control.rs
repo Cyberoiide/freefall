@@ -207,7 +207,11 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         if wanted == CANCEL {
             let _ = state.compare_exchange(CANCEL, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
-        for c in talk.chunk(&buf[..n], wanted) {
+        let out = talk.chunk(&buf[..n], wanted);
+        if wanted == TALK && out.last() == Some(&Control::AudioEnd) {
+            let _ = state.compare_exchange(TALK, IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        for c in out {
             if controls.send(c).is_err() {
                 let _ = child.kill();
                 return Ok(());
@@ -221,6 +225,35 @@ pub struct Talk {
     preroll: VecDeque<u8>,
     on: Option<Instant>,
     live: bool,
+    /// The room's level (dBFS), learned while nobody talks.
+    floor: f64,
+    /// This talk: speech heard so far, and the quiet since the last speech.
+    speech_ms: usize,
+    quiet_ms: usize,
+}
+
+/// A talk ends by itself after this much quiet once speech was heard, so
+/// one press of the talk key is enough: say it, stop, and it acts.
+pub const END_QUIET_MS: usize = 700;
+/// Speech shorter than this does not count (a click, a cough).
+pub const MIN_SPEECH_MS: usize = 200;
+/// A talk with no speech at all ends after this.
+pub const NO_SPEECH_MS: usize = 6000;
+/// Speech is this far above the room's level.
+pub const SPEECH_ABOVE_FLOOR_DB: f64 = 10.0;
+
+/// The level of PCM16 little-endian samples, in dBFS.
+pub fn dbfs(pcm: &[u8]) -> f64 {
+    let n = pcm.len() / 2;
+    if n == 0 {
+        return -100.0;
+    }
+    let sum: f64 = pcm
+        .chunks_exact(2)
+        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2))
+        .sum();
+    let rms = (sum / n as f64).sqrt().max(1.0);
+    20.0 * (rms / 32768.0).log10()
 }
 
 impl Talk {
@@ -229,6 +262,25 @@ impl Talk {
             preroll: VecDeque::with_capacity(BYTES_PER_SECOND * PREROLL_MS / 1000),
             on: None,
             live,
+            floor: -50.0,
+            speech_ms: 0,
+            quiet_ms: 0,
+        }
+    }
+
+    /// Whether this talk is over by itself: quiet after speech, or no speech at all.
+    fn heard_the_end(&mut self, pcm: &[u8]) -> bool {
+        let ms = pcm.len() * 1000 / BYTES_PER_SECOND;
+        if dbfs(pcm) > self.floor + SPEECH_ABOVE_FLOOR_DB {
+            self.speech_ms += ms;
+            self.quiet_ms = 0;
+        } else {
+            self.quiet_ms += ms;
+        }
+        if self.speech_ms >= MIN_SPEECH_MS {
+            self.quiet_ms >= END_QUIET_MS
+        } else {
+            self.quiet_ms >= NO_SPEECH_MS
         }
     }
 
@@ -236,22 +288,35 @@ impl Talk {
         !self.live && self.on.is_some_and(|t| t.elapsed() > MAX_TALK)
     }
 
+    /// What one recorded chunk turns into. `AudioEnd` while `wanted` is
+    /// TALK means the talk ended by itself (the caller sets the keys back).
     pub fn chunk(&mut self, pcm: &[u8], wanted: u8) -> Vec<Control> {
         let mut out = Vec::new();
         match (self.on.is_some(), wanted) {
             (false, TALK) => {
                 self.on = Some(Instant::now());
+                (self.speech_ms, self.quiet_ms) = (0, 0);
                 let mut first: Vec<u8> = self.preroll.drain(..).collect();
                 first.extend_from_slice(pcm);
                 out.push(Control::Audio(first));
             }
-            (true, TALK) => out.push(Control::Audio(pcm.to_vec())),
+            (true, TALK) => {
+                out.push(Control::Audio(pcm.to_vec()));
+                if !self.live && self.heard_the_end(pcm) {
+                    self.on = None;
+                    out.push(Control::AudioEnd);
+                }
+            }
             (true, IDLE) => {
                 self.on = None;
                 out.push(Control::AudioEnd);
             }
             (true, _) => self.on = None, // cancelled: the brain dropped it on the stop
             (false, _) => {
+                // The room's level follows quiet fast and loud slowly.
+                let db = dbfs(pcm);
+                let k = if db < self.floor { 0.3 } else { 0.01 };
+                self.floor += k * (db - self.floor);
                 self.preroll.extend(pcm);
                 let keep = BYTES_PER_SECOND * PREROLL_MS / 1000;
                 let extra = self.preroll.len().saturating_sub(keep);
@@ -293,6 +358,28 @@ mod tests {
         assert_eq!(t.chunk(&[3u8; CHUNK], TALK), vec![Control::Audio(vec![3u8; CHUNK])]);
         assert_eq!(t.chunk(&[4u8; CHUNK], IDLE), vec![Control::AudioEnd]);
         assert!(t.chunk(&[4u8; CHUNK], IDLE).is_empty());
+    }
+
+    #[test]
+    fn a_talk_ends_by_itself_after_speech_then_quiet() {
+        let loud: Vec<u8> = (0..CHUNK / 2)
+            .flat_map(|i| (if i % 2 == 0 { 8000i16 } else { -8000 }).to_le_bytes())
+            .collect();
+        let quiet = vec![0u8; CHUNK];
+        let mut t = Talk::new(false);
+        for _ in 0..20 {
+            t.chunk(&quiet, IDLE);
+        }
+        t.chunk(&loud, TALK);
+        for _ in 0..(MIN_SPEECH_MS / 20) {
+            assert!(!t.chunk(&loud, TALK).contains(&Control::AudioEnd));
+        }
+        let mut ended = false;
+        for _ in 0..(END_QUIET_MS / 20 + 1) {
+            ended |= t.chunk(&quiet, TALK).contains(&Control::AudioEnd);
+        }
+        assert!(ended);
+        assert!(dbfs(&loud) > -15.0 && dbfs(&quiet) < -90.0);
     }
 
     #[test]
