@@ -107,6 +107,26 @@ pub const CONFIRM_SETTLE: Duration = Duration::from_millis(500);
 /// show all of what a yes approves (it fits ~6 lines of ~200 characters).
 pub const CONFIRM_MAX_SUMMARY: usize = 400;
 
+/// The summary as the user must read it: control, bidi and invisible
+/// characters shown as `\u{..}`, so what the pill says is what a yes approves.
+fn visible_summary(summary: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != ' ')
+            || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+    };
+    summary
+        .chars()
+        .map(|c| {
+            if hidden(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// A `confirm.request` the user has not answered yet (policy `Ask`).
 struct PendingConfirm {
     id: String,
@@ -551,20 +571,21 @@ impl<T: Transport> Client<T> {
                 // One question at a time: a new one answers the old one no.
                 self.finish_confirm(false, "asked again")?;
                 let seconds = confirm_wait(r.countdown_s);
+                let summary = visible_summary(&r.summary);
                 let now = Instant::now();
                 self.confirm = Some(PendingConfirm {
                     id: r.confirm_id.clone(),
-                    summary: r.summary.clone(),
+                    summary: summary.clone(),
                     shown: now,
                     deadline: now + Duration::from_secs_f64(seconds),
                 });
-                self.log.push(format!("confirm asked ({seconds} s): {}", r.summary));
+                self.log.push(format!("confirm asked ({seconds} s): {summary}"));
                 let shown =
-                    self.tell(json!({ "ev": "confirm", "id": r.confirm_id, "summary": r.summary, "seconds": seconds }));
+                    self.tell(json!({ "ev": "confirm", "id": r.confirm_id, "summary": summary, "seconds": seconds }));
                 if !shown {
                     // No overlay took it: nobody can see what a yes would approve.
                     self.finish_confirm(false, "no overlay to show it")?;
-                } else if r.summary.chars().count() > CONFIRM_MAX_SUMMARY {
+                } else if summary.chars().count() > CONFIRM_MAX_SUMMARY {
                     self.finish_confirm(false, "too long to show in full")?;
                 }
             }
@@ -1226,6 +1247,19 @@ mod tests {
         ask(&mut c, &mut brain, 10.0);
         assert_eq!(reply(&mut brain), Some(false));
         assert!(!c.confirm_pending());
+    }
+
+    #[test]
+    fn the_summary_shows_hidden_characters() {
+        assert_eq!(
+            visible_summary("press ctrl+Return (button \"Send\")"),
+            "press ctrl+Return (button \"Send\")"
+        );
+        assert_eq!(
+            visible_summary("type \"a\u{202E}gnp.exe\""),
+            "type \"a\\u{202e}gnp.exe\""
+        );
+        assert_eq!(visible_summary("x\ny\u{200B}"), "x\\u{a}y\\u{200b}");
     }
 
     #[test]

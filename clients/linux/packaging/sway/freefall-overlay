@@ -362,7 +362,7 @@ class Buddy:
             grow(*self.draw_confirm(cr, now, cx, cy + 37))
         elif self.state != "idle" and self.text:
             grow(*self.draw_pill(cr, now, cx, cy + 37))
-        if self.bubble:
+        if self.bubble and not self.confirm:  # nothing covers the question
             grow(*self.draw_bubble(cr, now, cx, cy))
         return box
 
