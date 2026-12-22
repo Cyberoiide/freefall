@@ -471,6 +471,29 @@ def test_a_stop_right_after_the_release_also_stops_the_early_run(monkeypatch):
     asyncio.run(run())
 
 
+def test_lines_planned_early_are_checked_against_the_focus_at_the_release(monkeypatch):
+    """The planner writes `press space` while a text field has focus; focus
+    moves to a Delete button before the talk ends. The gate must judge the
+    line on the Delete button (it asks), not on the old field (it allows)."""
+    stt = CountingSTT(text="submit the search field")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch, script='press space\ndone "ok"\n')
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await send(ws, "client.state", ax_focus=dict(role="AXTextField", title="Search"))
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is not None and len(planner.calls) == 1  # written before the release
+            await send(ws, "client.state", ax_focus=dict(role="AXButton", title="Delete"))
+            await send(ws, "input.audio.end")
+            finished = await until(ws, "computer.safety.finished")
+            assert finished["outcome"] == "confirm" and "Delete" in finished["reason"], finished
+
+    asyncio.run(run())
+
+
 def test_an_early_plan_held_too_long_is_planned_again(monkeypatch):
     stt = CountingSTT(text="click the send button")
     monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
