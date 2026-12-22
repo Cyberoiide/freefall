@@ -63,7 +63,10 @@ fn session(mode: Mode, private: bool, draw: bool) -> (Client<MemTransport>, Brai
     let mut c = Client::new(cfg, client_end, backends);
     let shown: Shown = Rc::default();
     let sink = shown.clone();
-    c.notify = Some(Box::new(move |v| sink.borrow_mut().push(v)));
+    c.notify = Some(Box::new(move |v| {
+        sink.borrow_mut().push(v);
+        true
+    }));
     c.start(Duration::from_secs(1)).unwrap();
     let create = brain.expect("session.create");
     assert!(c.capture_once().unwrap());

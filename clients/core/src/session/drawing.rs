@@ -20,6 +20,8 @@ use crate::transport::Transport;
 
 /// Seconds an `ink.draw` shape shows when the brain gives no ttl.
 const INK_TTL: f64 = 1.2;
+/// The longest it shows (it is off the board, so off its limits).
+const INK_MAX_TTL: f64 = 10.0;
 
 impl<T: Transport> Client<T> {
     /// A draw line or `point`: shown on the overlay, acknowledged as
@@ -75,14 +77,6 @@ impl<T: Transport> Client<T> {
                 }
             }
         };
-        if placed && let Some(m) = mapping {
-            let fields = self
-                .secure_fields(&m)
-                .map_err(|e| format!("draw_secure_field: could not read the target's fields ({e})"))?;
-            if draw::covers(&place, spec.shape, &fields) {
-                return Err("draw_secure_field: never drawn over a password field".into());
-            }
-        }
         self.add_drawing(&spec, place, placed, on_element)?;
         Ok(json!({ "via": "overlay" }))
     }
@@ -108,7 +102,7 @@ impl<T: Transport> Client<T> {
             }
             (None, None) => return Ok(json!({ "via": "noop" })),
         };
-        self.tell(json!({ "ev": "point", "x": p[0], "y": p[1] }));
+        let mut shows = Vec::new();
         // Under the companion, which lands on the point, and its state pill
         // (the Mac puts it at +34, where the sway overlay's pill is).
         let mut below = p[1] + 68.0;
@@ -118,7 +112,7 @@ impl<T: Transport> Client<T> {
                 points: Vec::new(),
                 anchor: [p[0], r[1] + r[3] + 4.0],
             };
-            self.add_drawing(&Spec::new(Shape::Box), place, true, true)?;
+            shows.push((Spec::new(Shape::Box), place, true));
             below = below.max(r[1] + r[3] + 8.0);
         }
         if let Some(text) = label {
@@ -129,13 +123,40 @@ impl<T: Transport> Client<T> {
                 points: Vec::new(),
                 anchor: [p[0], below],
             };
-            self.add_drawing(&spec, place, true, false)?;
+            shows.push((spec, place, false));
+        }
+        // Checked before the companion flies: nothing shows if one is refused.
+        let mut label = Spec::new(Shape::Label);
+        label.text = Some(String::new());
+        self.check_secure(&label, &Place::new_at(p))?;
+        for (spec, place, _) in &shows {
+            self.check_secure(spec, place)?;
+        }
+        self.tell(json!({ "ev": "point", "x": p[0], "y": p[1] }));
+        for (spec, place, on_element) in shows {
+            self.add_drawing(&spec, place, true, on_element)?;
         }
         Ok(json!({ "via": "overlay" }))
     }
 
+    /// Refused when what it paints would cover a password field
+    /// (draw_secure_field). Every drawing goes through here first.
+    fn check_secure(&mut self, spec: &Spec, place: &Place) -> Result<(), String> {
+        let Some(m) = self.frames.back().map(|(_, m)| *m) else {
+            return Ok(());
+        };
+        let fields = self
+            .secure_fields(&m)
+            .map_err(|e| format!("draw_secure_field: could not read the target's fields ({e})"))?;
+        if draw::covers(draw::paint_bounds(spec, place), &fields) {
+            return Err("draw_secure_field: never drawn over a password field".into());
+        }
+        Ok(())
+    }
+
     /// Put it on the board (its limits) and on the overlay.
     fn add_drawing(&mut self, spec: &Spec, place: Place, placed: bool, on_element: bool) -> Result<(), String> {
+        self.check_secure(spec, &place)?;
         let life = draw::life(spec);
         let draw_time = draw::draw_time(spec, &place);
         let uid = self.board.uid();
@@ -231,6 +252,11 @@ impl<T: Transport> Client<T> {
             _ => None,
         };
         let Some((shape, place)) = place else { return };
+        let mut spec = Spec::new(if shape == "text" { Shape::Text } else { Shape::Box });
+        spec.text = d.params.get("text").and_then(Value::as_str).map(str::to_string);
+        if self.check_secure(&spec, &place).is_err() {
+            return;
+        }
         let text = d
             .params
             .get("text")
@@ -249,7 +275,7 @@ impl<T: Transport> Client<T> {
             "text": text,
             "color": d.color,
             "straight": true,
-            "life": d.ttl_ms.map_or(INK_TTL, |ms| ms as f64 / 1000.0),
+            "life": d.ttl_ms.map_or(INK_TTL, |ms| (ms as f64 / 1000.0).min(INK_MAX_TTL)),
             "draw_time": 0.2,
         }));
     }

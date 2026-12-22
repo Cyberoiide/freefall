@@ -636,22 +636,50 @@ fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-/// True when the drawing would cover part of a password field (SecureFields.covers).
-pub fn covers(place: &Place, shape: Shape, fields: &[[f64; 4]]) -> bool {
-    let r = match shape {
-        Shape::Step | Shape::Label | Shape::Text | Shape::Card | Shape::Answer => {
-            let [ax, ay] = place.anchor;
-            let a = [ax - 14.0, ay - 14.0, 28.0, 28.0];
-            let [px, py, pw, ph] = place.rect;
-            let (x0, y0) = (a[0].min(px), a[1].min(py));
-            [x0, y0, (a[0] + a[2]).max(px + pw) - x0, (a[1] + a[3]).max(py + ph) - y0]
-        }
-        _ => {
-            let [x, y, w, h] = place.rect;
-            [x - 4.0, y - 4.0, w + 8.0, h + 8.0]
-        }
-    };
-    fields.iter().any(|f| intersects(*f, r))
+fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    [
+        x0,
+        y0,
+        (a[0] + a[2]).max(b[0] + b[2]) - x0,
+        (a[1] + a[3]).max(b[1] + b[3]) - y0,
+    ]
+}
+
+/// Everything the overlay may paint for it, with room to spare: the shape
+/// with its stroke and glow, a label pill on any side the overlay may pick
+/// (at most 320 x 48), a note card or the answer card on any side of its
+/// target (DrawMetrics: 280 x 340, 380 x 420). Wider than SecureFields.covers
+/// on the Mac, which checks only the anchor: here the overlay lays cards and
+/// labels out after the check, so the check takes every place they can go.
+pub fn paint_bounds(spec: &Spec, place: &Place) -> [f64; 4] {
+    const PILL: [f64; 2] = [320.0, 48.0];
+    const CARD: [f64; 2] = [280.0, 340.0];
+    let [ax, ay] = place.anchor;
+    let around = |w: f64, h: f64, gap: f64| [ax - gap - w, ay - gap - h, 2.0 * (w + gap), 2.0 * (h + gap)];
+    let [x, y, w, h] = place.rect;
+    let pad = spec.width.unwrap_or(16) as f64 / 2.0 + 12.0;
+    let shape = [x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad];
+    match spec.shape {
+        Shape::Label | Shape::Step | Shape::Text => union(shape, around(PILL[0], PILL[1], 26.0)),
+        Shape::Card => union(shape, around(CARD[0], CARD[1], 14.0)),
+        Shape::Answer => union(shape, around(ANSWER_SIZE[0], ANSWER_SIZE[1], 14.0)),
+        _ if spec.text.is_some() => union(
+            shape,
+            [
+                x - PILL[0] - 10.0,
+                y - PILL[1] - 8.0,
+                w + 2.0 * (PILL[0] + 10.0),
+                h + 2.0 * (PILL[1] + 8.0),
+            ],
+        ),
+        _ => shape,
+    }
+}
+
+/// True when what it paints would cover part of a password field.
+pub fn covers(bounds: [f64; 4], fields: &[[f64; 4]]) -> bool {
+    fields.iter().any(|f| intersects(*f, bounds))
 }
 
 /// Seconds to draw it: ink at its pace (0.2-6 s), shapes a short stroke-in.
@@ -923,10 +951,27 @@ mod tests {
 
     #[test]
     fn a_drawing_over_a_password_field_is_caught() {
-        let p = Place::new_rect([100.0, 100.0, 50.0, 20.0]);
-        assert!(covers(&p, Shape::Box, &[[148.0, 110.0, 100.0, 20.0]]));
-        assert!(!covers(&p, Shape::Box, &[[300.0, 110.0, 100.0, 20.0]]));
-        let at = Place::new_at([10.0, 10.0]);
-        assert!(covers(&at, Shape::Label, &[[20.0, 20.0, 50.0, 10.0]]));
+        let field = |x: f64, y: f64| [[x, y, 100.0, 20.0]];
+        let b = paint_bounds(&spec("box 0 0 1 1"), &Place::new_rect([100.0, 100.0, 50.0, 20.0]));
+        assert!(covers(b, &field(155.0, 110.0)), "the glow reaches it");
+        assert!(!covers(b, &field(300.0, 110.0)));
+        let labeled = paint_bounds(
+            &spec(r#"box 0 0 1 1 "Save""#),
+            &Place::new_rect([100.0, 100.0, 50.0, 20.0]),
+        );
+        assert!(covers(labeled, &field(300.0, 110.0)), "its label may go beside it");
+        let at = Place::new_at([500.0, 500.0]);
+        assert!(covers(
+            paint_bounds(&spec(r#"label 0 0 "x""#), &at),
+            &field(600.0, 520.0)
+        ));
+        assert!(
+            covers(paint_bounds(&spec(r#"card 0 0 "x""#), &at), &field(200.0, 700.0)),
+            "a card left and below"
+        );
+        assert!(!covers(
+            paint_bounds(&spec(r#"card 0 0 "x""#), &at),
+            &field(1000.0, 1000.0)
+        ));
     }
 }
