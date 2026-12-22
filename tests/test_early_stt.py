@@ -308,6 +308,10 @@ def test_nothing_is_shown_or_run_before_push_to_talk_is_released(monkeypatch):
             assert not acting & set(seen), seen
             assert len(stt.calls) == 1 and s.early is not None and s.early._task.done()
             assert s.spec is not None and s.transcription is None
+            # MCP clients do not see it either.
+            assert await s.call("tasks") == []
+            with pytest.raises(ValueError, match="unknown task"):
+                await s.call("task_status", id=s.held_task)
             # Released: now, and only now, the request shows.
             await send(ws, "input.audio.end")
             await until(ws, "task.updated", title="click the send button")
@@ -435,6 +439,34 @@ def test_stop_words_and_instant_commands_are_not_planned_early(monkeypatch, said
             await talk(ws, voiced(600), quiet(400))
             await asyncio.sleep(0.2)
             assert s.spec is None and s.job is None and not planner.calls
+
+    asyncio.run(run())
+
+
+def test_a_stop_right_after_the_release_also_stops_the_early_run(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            spec, showing, publish = s.spec, asyncio.Event(), s.publish_tasks
+
+            async def slow_publish(*a, **kw):
+                showing.set()
+                await asyncio.sleep(0.3)
+                return await publish(*a, **kw)
+
+            s.publish_tasks = slow_publish
+            spec.release.set()  # confirmed ...
+            await asyncio.wait_for(showing.wait(), 2)
+            spec.job.cancel()  # ... and stopped while the task is being shown
+            await asyncio.gather(spec.job, return_exceptions=True)
+            runs = [t for t in asyncio.all_tasks() if t.get_coro().__qualname__.endswith("Brain.run")]
+            assert not runs, runs
 
     asyncio.run(run())
 

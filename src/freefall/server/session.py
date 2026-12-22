@@ -336,6 +336,7 @@ class Session:
         self.early = None
         self.spec = None
         self.spec_sent = False
+        self.held_task = None  # its task: hidden from the client and MCP until then
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -1066,6 +1067,8 @@ class Session:
                     self._published_tasks.pop(key, None)
                 self._last_note_id = note_id
             for t in self.tasks.list():
+                if t.id == self.held_task:
+                    continue  # planned early, not confirmed yet: nobody sees it
                 version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
@@ -1279,6 +1282,8 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
+        if release is not None:
+            self.held_task = t.id
         self.job = asyncio.create_task(self.plan(b, t, routine, release))
         return self.describe(t)
 
@@ -1378,9 +1383,13 @@ class Session:
                 self.planning = None
                 if self.current == t.id:
                     self.current = None
+                if self.held_task == t.id:
+                    self.held_task = None
                 self.user_tasks.discard(t.id)
                 self.tasks.remove(t.id)
                 raise
+            if self.held_task == t.id:
+                self.held_task = None
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -1452,6 +1461,12 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            if early_run is not None and not early_run.done():
+                # Stopped while it showed the task, before it awaited the early
+                # run: that run must never go on acting by itself.
+                early_run.cancel()
+                await asyncio.gather(early_run, return_exceptions=True)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
@@ -1908,10 +1923,10 @@ class Session:
                     tasks=await self.call("tasks"),
                 )
             case "tasks":
-                return [self.describe_mcp(t) for t in self.tasks.list()]
+                return [self.describe_mcp(t) for t in self.tasks.list() if t.id != self.held_task]
             case "task_status":
                 t = self.tasks.get(args["id"])
-                if t is None:
+                if t is None or t.id == self.held_task:
                     # Ids are unique per brain, and each brain process starts
                     # in its own block, so this is an id from an earlier app
                     # session or brain process (or none at all): never another task.
