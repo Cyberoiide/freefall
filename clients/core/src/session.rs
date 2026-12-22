@@ -86,13 +86,41 @@ fn another_freefall(error: String) -> String {
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 // A --listen session sends 5 frames a second; a slow model answers about
-// a frame up to ~10 s old, which must still map (fork).
-const KEEP_FRAMES: usize = 64;
+// a frame up to ~10 s old, which must still map (fork). A step the user
+// confirmed waits up to CONFIRM_MAX_S more, after the planning (MYS-407):
+// 256 frames is 51 s. A mapping is a few numbers.
+const KEEP_FRAMES: usize = 256;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
+
+/// Fork (MYS-407): the longest a confirmation waits, the Mac's default.
+pub const CONFIRM_MAX_S: f64 = 10.0;
+/// No yes counts this soon after the question shows or after the agent's
+/// own input (BuddyModel.approveSettle): a key already on its way, or one
+/// the agent pressed, never approves.
+pub const CONFIRM_SETTLE: Duration = Duration::from_millis(500);
+
+/// A `confirm.request` the user has not answered yet (policy `Ask`).
+struct PendingConfirm {
+    id: String,
+    summary: String,
+    shown: Instant,
+    deadline: Instant,
+}
+
+/// The pill waits the shorter of the brain's countdown and the cap; a
+/// missing or nonsense value waits the cap (ClientSession.confirmWait).
+fn confirm_wait(requested: f64) -> f64 {
+    let asked = if requested.is_finite() && requested > 0.0 {
+        requested
+    } else {
+        CONFIRM_MAX_S
+    };
+    asked.min(CONFIRM_MAX_S)
+}
 
 struct InputRefusal {
     cmd_id: String,
@@ -160,6 +188,10 @@ pub struct Client<T: Transport> {
     /// Fork: in drive mode, how long the pointer's target shows before the
     /// input goes out, so the overlay's companion flies there first.
     pub fly_ms: u64,
+    /// Fork: the confirmation waiting for the user's key.
+    confirm: Option<PendingConfirm>,
+    /// Fork: when the agent last posted input (a yes right after is not the user's).
+    last_post: Option<Instant>,
 }
 
 impl<T: Transport> Client<T> {
@@ -192,6 +224,8 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             notify: None,
             fly_ms: 0,
+            confirm: None,
+            last_post: None,
         }
     }
 
@@ -443,9 +477,14 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        self.expire_confirm()?;
+        let timeout = self.confirm.as_ref().map_or(timeout, |c| timeout.min(left(c.deadline)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.expire_confirm()?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
@@ -459,6 +498,10 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                if l.label != "Waiting for you" {
+                    // As on macOS: leaving the waiting state answers no.
+                    self.finish_confirm(false, "the task moved on")?;
+                }
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
@@ -480,6 +523,20 @@ impl<T: Transport> Client<T> {
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                // One question at a time: a new one answers the old one no.
+                self.finish_confirm(false, "asked again")?;
+                let seconds = confirm_wait(r.countdown_s);
+                let now = Instant::now();
+                self.confirm = Some(PendingConfirm {
+                    id: r.confirm_id.clone(),
+                    summary: r.summary.clone(),
+                    shown: now,
+                    deadline: now + Duration::from_secs_f64(seconds),
+                });
+                self.log.push(format!("confirm asked ({seconds} s): {}", r.summary));
+                self.tell(json!({ "ev": "confirm", "id": r.confirm_id, "summary": r.summary, "seconds": seconds }));
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -616,7 +673,9 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
+        let posted = self.b.input.post(&events, self.cfg.mode, target);
+        self.last_post = Some(Instant::now());
+        match posted {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
@@ -810,7 +869,9 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let acted = self.b.ax.act(target, &current, &action);
+        self.last_post = Some(Instant::now());
+        let via = acted?;
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -830,6 +891,8 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                // A stopped session answers no.
+                self.finish_confirm(false, "stopped")?;
                 self.tell(json!({ "ev": "stopped" }));
                 NackScope::Escape
             }
@@ -853,6 +916,61 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_NACK, &nack)?;
         self.send_results()?;
         Ok(d)
+    }
+
+    /// Fork (MYS-407): the user's answer to the pending confirmation (the
+    /// confirm keys). A yes in the first [`CONFIRM_SETTLE`] of the question,
+    /// or that soon after the agent's own input, is ignored: the question
+    /// stays. A no always counts. Returns whether a reply went out.
+    pub fn answer_confirm(&mut self, approved: bool) -> Result<bool, String> {
+        let Some(c) = &self.confirm else {
+            return Ok(false);
+        };
+        if approved {
+            let early = c.shown.elapsed() < CONFIRM_SETTLE;
+            let agent = self.last_post.is_some_and(|t| t.elapsed() < CONFIRM_SETTLE);
+            if early || agent {
+                let why = if early {
+                    "too soon after the question"
+                } else {
+                    "right after the agent's input"
+                };
+                self.log.push(format!("confirm: yes ignored, {why}"));
+                return Ok(false);
+            }
+        }
+        self.finish_confirm(approved, "your key")
+    }
+
+    /// Whether a confirmation waits for the user.
+    pub fn confirm_pending(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// The countdown ran out: no.
+    fn expire_confirm(&mut self) -> Result<(), String> {
+        if self.confirm.as_ref().is_some_and(|c| Instant::now() >= c.deadline) {
+            self.finish_confirm(false, "time-out")?;
+        }
+        Ok(())
+    }
+
+    /// Answer the pending confirmation, if any, and tell the overlay.
+    fn finish_confirm(&mut self, approved: bool, why: &str) -> Result<bool, String> {
+        let Some(c) = self.confirm.take() else {
+            return Ok(false);
+        };
+        let word = if approved { "approved" } else { "denied" };
+        self.log.push(format!("confirm {word} ({why}): {}", c.summary));
+        self.tell(json!({ "ev": "confirm-done", "id": c.id, "approved": approved }));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: c.id,
+                approved,
+            },
+        )?;
+        Ok(true)
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -905,5 +1023,144 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    use crate::transport::{Incoming, MemTransport, mem_pair};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Told = Rc<RefCell<Vec<Value>>>;
+
+    /// A started session that asks the user (policy Ask), the brain's end,
+    /// and what the overlay was told.
+    fn asking() -> (Client<MemTransport>, MemTransport, Told) {
+        let (transport, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("freefall-linux/0.2");
+        cfg.confirm = ConfirmPolicy::Ask;
+        let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
+        let told: Told = Rc::default();
+        let sink = told.clone();
+        c.notify = Some(Box::new(move |v| sink.borrow_mut().push(v)));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        (c, brain, told)
+    }
+
+    fn ask(c: &mut Client<MemTransport>, brain: &mut MemTransport, countdown: f64) {
+        let r = json!({"confirm_id": "k_1", "summary": "Send the email", "countdown_s": countdown});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 2, &r))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+    }
+
+    /// The confirm.reply the brain got, if any: `approved`.
+    fn reply(brain: &mut MemTransport) -> Option<bool> {
+        while let Ok(Some(Incoming::Text(t))) = brain.recv(Duration::from_millis(20)) {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::CONFIRM_REPLY {
+                assert_eq!(v["data"]["confirm_id"], "k_1");
+                return v["data"]["approved"].as_bool();
+            }
+        }
+        None
+    }
+
+    fn kinds(told: &Told) -> Vec<String> {
+        told.borrow()
+            .iter()
+            .map(|v| v["ev"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_confirmation_waits_for_the_users_yes_and_ignores_an_early_one() {
+        let (mut c, mut brain, told) = asking();
+        ask(&mut c, &mut brain, 60.0);
+        assert!(c.confirm_pending());
+        assert_eq!(reply(&mut brain), None, "nothing goes back before the user answers");
+        let shown = told.borrow()[0].clone();
+        assert_eq!(shown["ev"], "confirm");
+        assert_eq!(shown["summary"], "Send the email");
+        assert_eq!(shown["seconds"], CONFIRM_MAX_S, "the brain's 60 s is capped");
+        // A yes already on its way when the question shows does not count.
+        assert_eq!(c.answer_confirm(true), Ok(false));
+        assert!(c.confirm_pending());
+        std::thread::sleep(CONFIRM_SETTLE + Duration::from_millis(50));
+        // Nor one right after the agent's own input (it may have pressed the key).
+        c.last_post = Some(Instant::now());
+        assert_eq!(c.answer_confirm(true), Ok(false));
+        c.last_post = None;
+        assert_eq!(c.answer_confirm(true), Ok(true));
+        assert_eq!(reply(&mut brain), Some(true));
+        assert!(!c.confirm_pending());
+        assert_eq!(kinds(&told), ["confirm", "confirm-done"]);
+        assert_eq!(told.borrow()[1]["approved"], true);
+        assert_eq!(c.answer_confirm(true), Ok(false), "answered once");
+    }
+
+    #[test]
+    fn a_no_counts_at_once() {
+        let (mut c, mut brain, told) = asking();
+        ask(&mut c, &mut brain, 5.0);
+        assert_eq!(told.borrow()[0]["seconds"], 5.0);
+        assert_eq!(c.answer_confirm(false), Ok(true));
+        assert_eq!(reply(&mut brain), Some(false));
+        assert_eq!(told.borrow()[1]["approved"], false);
+    }
+
+    #[test]
+    fn the_countdown_running_out_answers_no() {
+        let (mut c, mut brain, told) = asking();
+        ask(&mut c, &mut brain, 0.2);
+        assert_eq!(reply(&mut brain), None);
+        let t = Instant::now();
+        // A long pump returns when the countdown ends, with the no sent.
+        c.pump(Duration::from_secs(5)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(reply(&mut brain), Some(false));
+        assert_eq!(kinds(&told), ["confirm", "confirm-done"]);
+        assert_eq!(confirm_wait(f64::NAN), CONFIRM_MAX_S);
+        assert_eq!(confirm_wait(-1.0), CONFIRM_MAX_S);
+    }
+
+    #[test]
+    fn a_stop_or_the_task_moving_on_answers_no() {
+        // The stop key (Esc twice).
+        let (mut c, mut brain, told) = asking();
+        ask(&mut c, &mut brain, 10.0);
+        for e in [UserEvent {
+            kind: safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t: 1.0,
+        }; 2]
+        {
+            c.on_user_event(e).unwrap();
+        }
+        assert!(c.stopped());
+        assert_eq!(reply(&mut brain), Some(false));
+        assert_eq!(kinds(&told), ["confirm", "confirm-done", "stopped"]);
+        // A stopped session answers a new question no, without asking.
+        ask(&mut c, &mut brain, 10.0);
+        assert_eq!(reply(&mut brain), Some(false));
+        assert!(!c.confirm_pending());
+
+        // A label other than "Waiting for you".
+        let (mut c, mut brain, _) = asking();
+        ask(&mut c, &mut brain, 10.0);
+        let label = json!({"label": "Listening"});
+        brain
+            .send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 0.0, 3, &label))
+            .unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert_eq!(reply(&mut brain), Some(false));
+    }
+
+    #[test]
+    fn other_clients_still_deny_at_once() {
+        assert_eq!(ClientConfig::new("freefall-windows/0.2").confirm, ConfirmPolicy::Deny);
     }
 }

@@ -6,6 +6,9 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
   (`$XDG_RUNTIME_DIR/freefall.ctl`) and from the microphone (`pw-record`, with 300 ms kept from before the key press).
 - Press **Super+Z** and talk; it acts when you stop talking (or press Super+Z again). **Super+Escape** stops everything (`freefall.sway`).
   `echo 'text open firefox' > $XDG_RUNTIME_DIR/freefall.ctl` types a request.
+- Before a risky step (send, delete, pay, a password) the companion shows the macOS confirm pill with a
+  countdown (at most 10 s): **Super+Y** does it, **Super+Shift+N** or **Super+Escape** cancels it, and the
+  countdown running out cancels it. A yes in the first 0.5 s, or right after the agent's own input, does not count.
 - `--live` streams the microphone all the time to a Live model (needs `GEMINI_API_KEY` or an OpenAI key).
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
   installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
