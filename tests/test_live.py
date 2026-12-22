@@ -1377,6 +1377,32 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
     asyncio.run(run())
 
 
+def test_live_stop_drops_live_audio_that_reached_push_to_talk(monkeypatch):
+    """Fork (MYS-404): a refused Live start leaves the client streaming for a
+    round trip; that audio lands in the push to talk recording. The client
+    sends live.stop after its stream, and the brain drops it there."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    async def run():
+        s, _ = local_session()
+        s.owner = True
+        s.emit = AsyncMock()
+        s.feed_early = lambda payload: None
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {"provider": "gemini-live:gemini-4-live"}}))
+            assert s.live is None
+            s.media(bytes([2]) + b"\0" * 12 + tone(0.04))
+            kept = len(s.audio)
+            await s.receive(json.dumps({"type": "live.stop", "data": {}}))
+            return kept, len(s.audio)
+        finally:
+            await s.close()
+
+    kept, after = asyncio.run(run())
+    assert kept > 0 and after == 0
+
+
 def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)

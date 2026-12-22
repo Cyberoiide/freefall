@@ -235,6 +235,10 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>) -> Result<(), String>
             let _ = child.wait();
             return Err("pw-record ended".into());
         }
+        if freefall_client_core::runner::take_live_ended() {
+            // Live ended without the Live key (refused, lost, a stop): leave it.
+            let _ = state.compare_exchange(LIVE, IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        }
         let mut wanted = state.load(Ordering::SeqCst);
         if wanted == TALK && talk.too_long() {
             let _ = state.compare_exchange(TALK, IDLE, Ordering::SeqCst, Ordering::SeqCst);

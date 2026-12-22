@@ -70,11 +70,14 @@ Super+Escape stops the agent. Relay logs: `journalctl -u freefall-input` (device
 
 ## Live mode (MYS-404)
 
-Live mode is OpenAI Skydive's trick: a realtime model hears you and watches the screen, and it acts while you
-are still talking. There is no end of talk to wait for. Press **Super+Shift+Z** (`echo live` into the FIFO) to
-switch it on. The companion shows *Live*, a bubble with what you say and one with what it answers. Press it
-again to switch Live off; push to talk (Super+Z) then works as before. Super+Escape stops everything, Live
-included.
+Live mode is OpenAI Skydive's trick: a realtime model hears you and watches the screen, and it is meant to act
+while you are still talking, with no end of talk to wait for. On the fixture it has not done that yet: every
+click came after the sentence ended (below). Press **Super+Shift+Z** (`echo live` into the FIFO) to switch it
+on. The client prints who gets the microphone and the screen. The companion shows *Live*, a bubble with what you
+say and one with what it answers (`--speak` does not read these out: the Live model has its own voice). Press
+it again to switch Live off; push to talk (Super+Z) then works as before. Super+Escape or Esc twice stops
+everything, Live included. When the brain refuses or loses Live (no key, quota, network), Live switches off by
+itself and Super+Z works.
 
 - While Live is on, the microphone and the screen go to the Live model, `live_provider` (default
   `gemini-live:gemini-live-1`, Google). The brain sends only speech, with 0.3 s before it and 1 s after it,
@@ -85,9 +88,12 @@ included.
   with `EnvironmentFile=`. The config names only the variable; the key is never in git.
 - With on-device speech (`stt = "parakeet:v3"`) the brain refuses Live, as if your voice had to stay on this
   computer. `live_allowed = true` in `~/.config/freefall/config.toml` allows it. Push to talk stays on device.
-- Measured on the fixture screen (dry-run, `gemini-live-1`, 3 runs, with the Wi-Fi uplink full of other
-  traffic: 240-330 ms ping). *Listening* shows 1.8-4 s after you start talking. The first click comes 13.7-25.6 s
-  after you stop: 9-18 s in Gemini (the transcript and the tool call), then 5-9 s in the grounder. On a full
-  uplink every request waits in the router's queue, so a quiet line should be much faster. That is not measured yet.
+- Measured on the fixture screen (dry-run, `gemini-live-1`, 3 runs of one short sentence, with the Wi-Fi uplink
+  full of other traffic: 240-330 ms ping). *Listening* shows 1.8-4 s after you start talking. The first click
+  comes 13.7-25.6 s after you stop: 9-18 s in Gemini (the transcript and the tool call), then 5-9 s in the
+  grounder. Gemini sent the tool call with the end of speech, never during it. The full uplink is the likely
+  cause of the delay; a quiet line is not measured yet.
+- The free key has a small quota: after a few test sessions Gemini closed with "You exceeded your current quota"
+  (code 1011), and Live switched off.
 
 Logs: `journalctl --user -fu freefall-client`, timings: `freefall replay ~/.local/state/freefall/runs`.

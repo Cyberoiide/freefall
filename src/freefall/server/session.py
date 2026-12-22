@@ -874,6 +874,12 @@ class Session:
                 with suppress(LiveStartError):
                     await self.live_start(d.get("provider"), speak=d.get("speak") is True)
             case "live.stop":
+                # Fork (MYS-404): with no Live running, audio the client
+                # streamed for Live (a start refused or lost) went to the push
+                # to talk recording; the client sends live.stop after it.
+                if self.live is None:
+                    self.drop_audio()
+                    self.audio_overflow = False
                 await self.live_stop()
             case "ax.result":
                 self.resolve(d["query_id"], d)
@@ -1591,7 +1597,8 @@ class Session:
         """The frame guard tripped: end Live and any running task now, so no
         further model call happens in this session."""
         self.last_error = f"frame guard tripped: {self.frame_guard.tripped}"
-        await self.live_stop()
+        # Fork (MYS-404): with an error, as clients end Live only on one.
+        await self.live_stop(disconnected=True)
         await self.stop(False)
 
     @contextmanager

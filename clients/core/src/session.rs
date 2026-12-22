@@ -643,7 +643,13 @@ impl<T: Transport> Client<T> {
                 self.tell(json!({ "ev": "live", "on": l.on, "error": l.error }));
             }
             BrainEvent::LiveTranscript(t) => {
-                let ev = if t.role == Speaker::User { "transcript" } else { "say" };
+                // live-say, not say: --speak speaks every say, and Live sends
+                // its answer again each time it grows.
+                let ev = if t.role == Speaker::User {
+                    "transcript"
+                } else {
+                    "live-say"
+                };
                 self.tell(json!({ "ev": ev, "text": t.text }));
             }
             BrainEvent::LiveActivity(a) => {
