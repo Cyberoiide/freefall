@@ -157,6 +157,13 @@ def short(text, n):
     return cut.rstrip(",;:-") + "…"
 
 
+def typing(bubble):
+    """Seconds a say bubble types on: as long as its voice speaks, or at most 0.9 s."""
+    if bubble.get("ms"):
+        return float(bubble["ms"]) / 1000
+    return min(0.9, 0.022 * len(bubble["text"]))
+
+
 def ease(u):
     return 4 * u**3 if u < 0.5 else 1 - (-2 * u + 2) ** 3 / 2
 
@@ -221,8 +228,9 @@ class Buddy:
         if state == "error":
             self.shake = now
 
-    def say(self, text, kind="say"):
-        self.bubble = {"text": " ".join(str(text).split()), "kind": kind, "start": time.monotonic()}
+    def say(self, text, kind="say", ms=None):
+        # ms: how long the voice speaks it (--speak); the bubble types on in step.
+        self.bubble = {"text": " ".join(str(text).split()), "kind": kind, "start": time.monotonic(), "ms": ms}
 
     def fly(self, x, y, ripple):
         now = time.monotonic()
@@ -255,7 +263,7 @@ class Buddy:
             elif st == "stopped" and self.state != "error":
                 self.set_state("paused", "Stopped")
         elif kind == "say":
-            self.say(ev.get("text", ""))
+            self.say(ev.get("text", ""), ms=ev.get("ms"))
         elif kind == "error":
             self.set_state("error", short(ev.get("text") or ev.get("code") or "Error", 40))
         elif kind == "stopped":
@@ -323,8 +331,7 @@ class Buddy:
             self.burst = None
         if self.bubble and self.bubble["kind"] == "say":
             b = self.bubble
-            n, words = len(b["text"]), len(b["text"].split())
-            if now > b["start"] + min(0.9, 0.022 * n) + 3 + 0.04 * words + 0.4:
+            if now > b["start"] + typing(b) + 3 + 0.04 * len(b["text"].split()) + 0.4:
                 self.bubble = None
 
     def draw(self, cr, now):
@@ -575,10 +582,9 @@ class Buddy:
         text = b["text"]
         opacity, dy = 1.0, 0.0
         if b["kind"] == "say":
-            n = max(1, len(text))
-            per = min(0.022, 0.9 / n)
-            text = text[: int((now - b["start"]) / per) + 1]
-            fade_at = b["start"] + min(0.9, 0.022 * n) + 3 + 0.04 * len(b["text"].split())
+            per = typing(b) / max(1, len(text))
+            text = text[: int((now - b["start"]) / per) + 1] if per > 0 else text
+            fade_at = b["start"] + typing(b) + 3 + 0.04 * len(b["text"].split())
             if now > fade_at:
                 opacity = max(0.0, 1 - (now - fade_at) / 0.4)
                 dy = -4 * (1 - opacity)

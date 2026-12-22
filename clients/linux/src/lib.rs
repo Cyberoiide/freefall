@@ -38,6 +38,7 @@ pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
+pub mod speech;
 pub mod takeover;
 pub mod target;
 pub mod windows;
@@ -193,7 +194,7 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
             hooks,
             controls,
             live,
-            overlay::notifier(),
+            speech::notifier(overlay::notifier()),
             output,
         );
     }
@@ -218,7 +219,7 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
         hooks,
         controls,
         live,
-        overlay::notifier(),
+        speech::notifier(overlay::notifier()),
         output,
     )
 }
@@ -245,6 +246,7 @@ pub fn main() -> i32 {
     }
     let (args, listen) = take_flag(args, "--listen");
     let (args, live) = take_flag(args, "--live");
+    let (args, speak) = take_flag(args, "--speak");
     // Drive mode is wired up here: the portal's (or XTest) input, and a stop
     // key (Esc twice, the GlobalShortcuts portal, or --listen's FIFO).
     let a = match runner::parse_args_with(&args, true) {
@@ -259,6 +261,9 @@ pub fn main() -> i32 {
     };
     let print = |line: String| println!("{line}");
     if listen || live {
+        if speak && let Err(e) = speech::enable() {
+            eprintln!("--speak: {e}; replies show without a voice");
+        }
         return runner::exit_code(run_listen_real(&a, live, print));
     }
     // A run without --text only checks the connection: it builds no screen

@@ -16,6 +16,16 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
   bubble) on a click-through layer-shell surface, from events on `$XDG_RUNTIME_DIR/freefall-overlay.sock`.
   It follows your pointer when the input relay runs (below); otherwise it rests where the agent acted, or at the bottom right.
 - `open "App"` starts an installed app through its desktop entry (`gtk-launch`).
+- `--speak` (off by default) speaks every `say` reply as it arrives, on the machine, with no key and no network:
+  piper (an on-device voice) and `pw-play`. A reply is spoken by its language's voice, English or French (the
+  request's language when the reply has no words, as "56"). The say bubble shows when the voice starts and types on
+  while it speaks. Super+Z (a new talk), Super+Escape and a typed request stop it at once; no reply starts during a
+  talk, and the microphone keeps nothing it hears while the voice speaks. First sound after the reply, on the Dell:
+  about 0.1 to 0.2 s in English, 0.3 to 0.5 s in French (its voice runs at 44.1 kHz), up to about 0.9 s when the first
+  sentence is very long. Not with `--live` (its model has its own voice). Two piper processes stay loaded (about
+  100 MB each). Install the voices once with `speech-setup.sh` (about 150 MB to `~/.local/share/freefall/speech`,
+  each file checked against its SHA-256), then add `--speak` to `ExecStart` in `freefall-client.service`.
+  `speech-setup.sh --en en_US-joe-medium --fr fr_FR-siwis-medium` changes a voice (the script lists the voices it knows).
 
 Setup: build luminous from the AUR with `makepkg`, then
 
@@ -23,6 +33,7 @@ Setup: build luminous from the AUR with `makepkg`, then
 clients/linux/packaging/sway/luminous-user.sh xdg-desktop-portal-luminous-*.pkg.tar.zst
 uv venv -p 3.12 .venv && uv pip install -p .venv/bin/python -e ".[voice,local-stt]"
 .venv/bin/freefall speech-model install parakeet:v3
+clients/linux/packaging/sway/speech-setup.sh   # only for --speak
 clients/linux/packaging/sway/install.sh
 ```
 
