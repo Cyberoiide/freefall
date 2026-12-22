@@ -107,13 +107,16 @@ pub const CONFIRM_SETTLE: Duration = Duration::from_millis(500);
 /// show all of what a yes approves (it fits ~6 lines of ~200 characters).
 pub const CONFIRM_MAX_SUMMARY: usize = 400;
 
-/// The summary as the user must read it: control, bidi and invisible
-/// characters shown as `\u{..}`, so what the pill says is what a yes approves.
+/// The summary as the user must read it: control and bidi characters, and
+/// all that Unicode says draw nothing (Default_Ignorable_Code_Point), shown
+/// as `\u{..}`, so what the pill says is what a yes approves.
 fn visible_summary(summary: &str) -> String {
     let hidden = |c: char| {
-        (c.is_control() && c != ' ')
-            || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+        c.is_control()
+            || matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{070F}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+                | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
     };
     summary
         .chars()
@@ -1260,6 +1263,11 @@ mod tests {
             "type \"a\\u{202e}gnp.exe\""
         );
         assert_eq!(visible_summary("x\ny\u{200B}"), "x\\u{a}y\\u{200b}");
+        // Tag characters and variation selectors draw nothing, and can carry a whole hidden text.
+        assert_eq!(
+            visible_summary("a\u{E0041}\u{FE01}\u{E0100}"),
+            "a\\u{e0041}\\u{fe01}\\u{e0100}"
+        );
     }
 
     #[test]
