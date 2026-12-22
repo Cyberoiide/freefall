@@ -25,7 +25,7 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
   sentence is very long. Not with `--live` (its model has its own voice). Two piper processes stay loaded (about
   100 MB each). Install the voices once with `speech-setup.sh` (about 150 MB to `~/.local/share/freefall/speech`,
   each file checked against its SHA-256), then add `--speak` to `ExecStart` in `freefall-client.service`.
-  `speech-setup.sh --en en_US-joe-medium --fr fr_FR-siwis-medium` changes a voice (the script lists the voices it knows).
+  `speech-setup.sh --en en_US-joe-medium --fr fr_FR-siwis-medium` changes a voice (the script lists the voices it knows); restart `freefall-client` after.
 
 Setup: build luminous from the AUR with `makepkg`, then
 

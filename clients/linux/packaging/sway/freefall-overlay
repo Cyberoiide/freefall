@@ -8,7 +8,7 @@ A transparent layer-shell surface over the whole output that takes no input.
 
 Events come from freefall-linux --listen as JSON datagrams on
 $XDG_RUNTIME_DIR/freefall-overlay.sock:
-  talk {on}, level {db}, task {state,title}, label {label}, say {text},
+  talk {on}, level {db}, task {state,title}, label {label}, say {text,ms}, say-end,
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
   scroll, open {target}, stopped, confirm {id,summary,seconds},
   confirm-done {id,approved}, pointer {x,y}.
@@ -264,6 +264,11 @@ class Buddy:
                 self.set_state("paused", "Stopped")
         elif kind == "say":
             self.say(ev.get("text", ""), ms=ev.get("ms"))
+        elif kind == "say-end":
+            # The voice is over or was cut: the rest of its line shows now.
+            b = self.bubble
+            if b and b["ms"]:
+                b["ms"] = min(b["ms"], (time.monotonic() - b["start"]) * 1000)
         elif kind == "error":
             self.set_state("error", short(ev.get("text") or ev.get("code") or "Error", 40))
         elif kind == "stopped":

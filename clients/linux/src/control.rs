@@ -101,7 +101,9 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
     std::thread::Builder::new()
         .name("freefall-mic".into())
         .spawn(move || {
-            if let Err(e) = record(mic_state, mic_controls, live) {
+            let ended = record(mic_state, mic_controls, live);
+            crate::speech::listening(false); // no talk goes on without a microphone
+            if let Err(e) = ended {
                 eprintln!("microphone: {e} (typed requests still work: echo 'text ...' > the control FIFO)");
             }
         })

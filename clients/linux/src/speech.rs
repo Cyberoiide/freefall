@@ -207,7 +207,7 @@ pub fn enable() -> Result<(), String> {
 /// The session's `notify` hook with speech: a `say` goes to the voice (which
 /// shows the bubble when it starts), a stop silences it; the rest, and
 /// everything when speech is off, goes on to `inner` (the overlay).
-pub fn notifier(inner: Option<Box<dyn FnMut(Value)>>) -> Option<Box<dyn FnMut(Value)>> {
+pub fn notifier(inner: Option<Box<dyn FnMut(Value) -> bool>>) -> Option<Box<dyn FnMut(Value) -> bool>> {
     let Some(queue) = QUEUE.get() else { return inner };
     let mut inner = inner;
     let mut asked = Lang::En;
@@ -225,15 +225,13 @@ pub fn notifier(inner: Option<Box<dyn FnMut(Value)>>) -> Option<Box<dyn FnMut(Va
                     heard: Instant::now(),
                 };
                 if queue.send(line).is_ok() {
-                    return;
+                    return true;
                 }
             }
             Some("stopped") => stop(),
             _ => {}
         }
-        if let Some(n) = inner.as_mut() {
-            n(v);
-        }
+        inner.as_mut().is_some_and(|n| n(v))
     }))
 }
 
@@ -338,7 +336,8 @@ impl Speaker {
     /// while the one before plays.
     fn speak(&mut self, line: &Line) {
         if !Self::current(line.generation) {
-            return; // stopped while queued
+            self.show(&line.text, None); // stopped while queued: silent, still readable
+            return;
         }
         let lang = line.lang;
         let i = self.voices.iter().position(|v| v.0 == lang).unwrap_or(0);
@@ -375,8 +374,10 @@ impl Speaker {
             }
         }
         wait(line.generation);
-        if !shown && Self::current(line.generation) {
-            self.show(&line.text, None); // not spoken (a talk, no voice): the bubble still shows
+        if !shown {
+            self.show(&line.text, None); // not spoken (a stop, a talk, no voice): the bubble still shows
+        } else if let Some(o) = &self.overlay {
+            o.send(&json!({ "ev": "say-end" })); // over or cut: the bubble shows the rest now
         }
     }
 }
@@ -441,6 +442,20 @@ mod tests {
         assert_eq!(lang_of("Firefox"), None);
         assert_eq!(lang_of("Hello!"), Some(Lang::En));
         assert_eq!(lang_of("combien font 7 fois 8"), Some(Lang::Fr));
+    }
+
+    #[test]
+    fn a_talk_cuts_the_voice_and_drops_its_line() {
+        let line = GEN.load(Ordering::SeqCst);
+        *player() = Some(Command::new("sleep").arg("30").spawn().unwrap());
+        assert!(speaking());
+        listening(true);
+        assert!(!speaking() && !wait(line));
+        // Only the start of a talk stops: a line that comes during it stays current.
+        let during = GEN.load(Ordering::SeqCst);
+        listening(true);
+        listening(false);
+        assert!(Speaker::current(during));
     }
 
     #[test]

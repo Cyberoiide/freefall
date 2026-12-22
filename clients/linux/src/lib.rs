@@ -261,7 +261,9 @@ pub fn main() -> i32 {
     };
     let print = |line: String| println!("{line}");
     if listen || live {
-        if speak && let Err(e) = speech::enable() {
+        if speak && live {
+            eprintln!("--speak: not with --live (the Live model has its own voice)");
+        } else if speak && let Err(e) = speech::enable() {
             eprintln!("--speak: {e}; replies show without a voice");
         }
         return runner::exit_code(run_listen_real(&a, live, print));
