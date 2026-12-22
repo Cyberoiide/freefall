@@ -45,6 +45,10 @@ const CANCEL: u8 = 2;
 
 /// The FIFO the key bindings write to.
 pub fn fifo_path() -> Result<PathBuf, String> {
+    // A private FIFO for a test client next to the installed one.
+    if let Some(p) = std::env::var_os("FREEFALL_CTL") {
+        return Ok(PathBuf::from(p));
+    }
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
     Ok(PathBuf::from(dir).join("freefall.ctl"))
 }
