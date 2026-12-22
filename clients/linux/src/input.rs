@@ -269,24 +269,44 @@ pub fn open_command(
 /// an http, https or mailto link.
 pub fn launch_app(name: &str) -> Result<&'static str, String> {
     let (program, arg) = open_command(name, desktop_entries)?;
+    start(program, &arg)?;
+    Ok(program)
+}
+
+/// Run `program arg` and report a failure within a second (`xdg-open` exits
+/// at once when no app handles the link). A program still running then is the
+/// app itself, and is left alone.
+fn start(program: &str, arg: &str) -> Result<(), String> {
     let mut child = std::process::Command::new(program)
-        .arg(&arg)
+        .arg(arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    std::thread::spawn(move || child.wait());
-    Ok(if program == "xdg-open" {
-        "xdg-open"
-    } else {
-        "desktop-entry"
-    })
+        .map_err(|e| format!("open_failed: {program}: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait()));
+    match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+        Ok(Ok(status)) if !status.success() => Err(format!("open_failed: {program} could not open it ({status})")),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod open_tests {
-    use super::{find_app, open_command};
+    use super::{find_app, open_command, start};
+
+    #[test]
+    fn a_program_that_fails_at_once_is_an_error_and_a_running_one_is_not() {
+        assert!(start("false", "x").unwrap_err().starts_with("open_failed"));
+        assert!(
+            start("no-such-program-411", "x")
+                .unwrap_err()
+                .starts_with("open_failed")
+        );
+        assert_eq!(start("true", "x"), Ok(()));
+        assert_eq!(start("sleep", "2"), Ok(()));
+    }
 
     #[test]
     fn links_go_to_xdg_open_and_names_to_desktop_entries() {

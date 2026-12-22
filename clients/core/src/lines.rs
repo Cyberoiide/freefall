@@ -118,17 +118,23 @@ pub fn open_link(target: &str) -> Result<Option<&str>, String> {
         return Err(OPEN_SCHEME_REFUSED.into());
     }
     let invalid = || Err(OPEN_INVALID_URL.to_string());
-    // ASCII only, no space or control character, every % a full escape that
-    // decodes to no control character.
+    // ASCII only, no space or control character, every % a full escape, and
+    // the decoded text is UTF-8 without control characters (%C2%85 is one).
     let b = s.as_bytes();
     if b.len() > MAX_OPEN_CHARS || !b.iter().all(|c| c.is_ascii_graphic() && !b"\\\"<>".contains(c)) {
         return invalid();
     }
-    for (i, _) in s.match_indices('%') {
-        match s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(v) if !v.is_ascii_control() => {}
-            _ => return invalid(),
-        }
+    let mut parts = s.split('%');
+    let mut decoded = parts.next().unwrap_or("").as_bytes().to_vec();
+    for p in parts {
+        let Some(v) = p.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+            return invalid();
+        };
+        decoded.push(v);
+        decoded.extend(&p.as_bytes()[2..]);
+    }
+    if !String::from_utf8(decoded).is_ok_and(|d| !d.contains(char::is_control)) {
+        return invalid();
     }
     if scheme == "mailto" {
         // Only an address and ordinary draft fields, never mail-client options.
@@ -585,6 +591,7 @@ mod tests {
             "https://example.com",
             " HTTP://example.com:8080/a?b=c#d ",
             "https://example.com/a%20b",
+            "https://example.com/caf%C3%A9",
             "mailto:me@example.com",
             "mailto:me@example.com?subject=Hi&body=See%20you",
         ] {
@@ -608,6 +615,10 @@ mod tests {
             "https://example.com/\u{7}",
             "https://example.com/%0a",
             "https://example.com/%zz",
+            "https://example.com/%4",
+            "https://example.com/%C2%85",
+            "https://example.com/%C2%9B31m",
+            "https://example.com/%ff",
             "https://example.com/é",
             "https://user@example.com",
             "https://example.com:0",

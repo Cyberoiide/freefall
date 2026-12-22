@@ -13,6 +13,9 @@ PartOf=graphical-session.target
 ExecStart=%h/.local/bin/freefall-linux --listen --mode drive --yes --max-width 1280
 Restart=on-failure
 RestartSec=5
+# A browser or app that `open` started must outlive a restart of the client.
+# pw-record ends by itself when the client's end of its pipe closes.
+KillMode=process
 
 [Install]
 WantedBy=graphical-session.target
