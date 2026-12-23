@@ -384,6 +384,8 @@ pub fn run_listen(
     if notify.is_some() {
         cfg.confirm = crate::safety::ConfirmPolicy::Ask;
     }
+    // Fork (MYS-410): the listen client draws on its overlay.
+    cfg.draw = notify.is_some();
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
