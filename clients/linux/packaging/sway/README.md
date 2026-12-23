@@ -12,6 +12,10 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
 - **Super+Shift+Z** switches Live mode on and off (below). `--live` starts the client with Live on.
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
   installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
+- Screenshots come from `grim` (install it), one fresh capture per frame: luminous's PipeWire stream can stop
+  for good. The log says which one is in use (`screen capture: grim, eDP-1`). Only the shared screen is captured,
+  and only while the portal session is open. With two screens on, luminous does not say which one is shared, so
+  the PipeWire stream is used.
 - `freefall-overlay` draws the macOS companion (the drop, its states, flight, trail, ripple, pill and speech
   bubble) on a click-through layer-shell surface, from events on `$XDG_RUNTIME_DIR/freefall-overlay.sock`.
   It follows your pointer when the input relay runs (below); otherwise it rests where the agent acted, or at the bottom right.

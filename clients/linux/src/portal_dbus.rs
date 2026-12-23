@@ -330,6 +330,23 @@ impl PortalSession {
             .map(|_| ())
             .map_err(e)
     }
+
+    /// Fork: asks the portal whether this session is still open. Its object
+    /// is gone once the session is closed, and so is the bus name when the
+    /// portal dies; both answer with an error.
+    pub fn open_check(&self) -> impl Fn() -> bool + 'static {
+        let (conn, handle) = (self.conn.clone(), self.handle.clone());
+        move || {
+            conn.call_method(
+                Some(DESTINATION),
+                &handle,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.portal.Session", "version"),
+            )
+            .is_ok()
+        }
+    }
 }
 
 impl Drop for PortalSession {
@@ -358,6 +375,10 @@ pub struct RawFrame {
 
 pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
+
+    fn size(&self) -> Option<[u32; 2]> {
+        self.latest().map(|f| [f.width, f.height])
+    }
 }
 
 /// Capture over a portal stream.
@@ -378,7 +399,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.frames.size()
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {

@@ -314,7 +314,8 @@ pub struct Talk {
 
 /// A talk ends by itself after this much quiet once speech was heard, so
 /// one press of the talk key is enough: say it, stop, and it acts.
-pub const END_QUIET_MS: usize = 700;
+/// Measured on the Dell (MYS-412): pauses inside a request reach 560 ms.
+pub const END_QUIET_MS: usize = 900;
 /// Speech shorter than this does not count (a click, a cough).
 pub const MIN_SPEECH_MS: usize = 200;
 /// A talk with no speech at all ends after this.
