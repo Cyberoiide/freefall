@@ -67,10 +67,10 @@ included), but a small system service that reads them and passes on almost nothi
 - The agent's own input never shows up: the luminous portal injects through sway's virtual pointer and keyboard,
   which have no device node. uinput devices (ydotool, other portals; bus 6, `/devices/virtual/input`) are skipped.
   So a key remapper that works through uinput (keyd, kanata) hides its keyboard from takeover.
-- The pointer position is an estimate: the relay's motion scaled by your libinput speed (`swaymsg -t get_inputs`),
-  clamped to the outputs, and reset to where the agent moved it on every agent move. The overlay gets
+- The pointer position is an estimate: the relay's motion scaled by your libinput settings (`swaymsg -t get_inputs`):
+  1 + speed for mice and flat touchpads, libinput's speed-dependent curve for adaptive touchpads; clamped to the outputs, and reset to where the agent moved it on every agent move. The overlay gets
   `pointer {x, y}` at most 30 times a second and springs to pointer + (24, 20), except while working or waiting.
-  It starts in the middle of the screen and can drift on a touchpad (acceleration depends on finger speed).
+  It starts in the middle of the screen and drifts a little (on the Dell's touchpad, 25 px median over 45 s).
 
 Install once (root):
 

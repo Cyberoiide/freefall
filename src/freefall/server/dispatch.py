@@ -82,6 +82,10 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+# Fork (sway): how long after a yes the overlay has surely dropped the pill.
+PILL_GONE_S = 0.08
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
@@ -188,6 +192,13 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
+        if approved is True and s.platform == "linux":
+            # Fork (sway): grim's frames show the overlay, and the confirm pill
+            # covered the target while it asked. Until a frame without it
+            # arrives, the target check (stale) reads the pill as the screen
+            # changing and refuses the click the user just approved.
+            asked = s.clock.now()
+            await s.ring.wait_for(lambda f: f.t > asked + PILL_GONE_S, 1.0)
         return approved is True
 
     async def finalize(self, cmd, v):

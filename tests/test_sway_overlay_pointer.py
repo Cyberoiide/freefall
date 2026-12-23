@@ -74,3 +74,20 @@ def test_without_pointer_events_it_still_docks():
     b.set_state("done")
     settle(b, t, 5.0)
     assert b.pointer == b.dock()
+
+
+def test_the_bubble_stays_on_screen_when_the_pointer_is_at_an_edge():
+    # The pointer is an estimate from mouse motion; it can end at a corner.
+    import cairo
+
+    o = load()
+    b = o.Buddy(None)
+    b.w, b.h = 1920, 1200
+    t = settle(b, b.last, 0.1)
+    b.event({"ev": "pointer", "x": 1919, "y": 1199})
+    t = settle(b, t)
+    b.event({"ev": "say", "text": "I can't tell who 'her' is. Which chat should I use, and should I open WhatsApp first?"})
+    t = settle(b, t, 0.5)
+    cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, b.w, b.h))
+    x0, y0, x1, y1 = b.draw_bubble(cr, t, *b.tip)
+    assert x0 + 20 >= 0 and y0 + 12 >= 0 and x1 - 20 <= b.w and y1 - 24 <= b.h

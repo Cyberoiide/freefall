@@ -319,9 +319,43 @@ impl Mapper {
 /// Overlay pointer events, at most 30 a second.
 pub const POINTER_EVERY: Duration = Duration::from_millis(33);
 
-// shortcut: libinput's touchpad acceleration depends on finger speed; one
-// fixed gain is a guess, tune it on the real touchpad if the companion lags.
-const TOUCHPAD_GAIN: f64 = 0.5;
+/// How sway turns a device's motion (1000-dpi units) into pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Accel {
+    /// One gain: libinput's flat profile is exactly 1 + speed.
+    Gain(f64),
+    /// libinput's adaptive touchpad curve, times its speed setting's factor.
+    Touchpad(f64),
+}
+
+/// libinput's touchpad_accel_profile_linear (filter-touchpad.c, 1.33):
+/// the factor for a finger speed in mm/s at speed setting 0.
+fn touchpad_factor(mm_s: f64) -> f64 {
+    const THRESHOLD: f64 = 130.0;
+    let f = if mm_s < 7.0 {
+        (0.1 * mm_s + 0.3).min(0.9)
+    } else if mm_s < THRESHOLD {
+        0.9
+    } else {
+        let v = mm_s.min(4.0 * THRESHOLD);
+        0.0025 * (v / THRESHOLD) * (v - THRESHOLD) + 0.9
+    };
+    f * 0.2968 // TP_MAGIC_SLOWDOWN
+}
+
+/// The finger speed over the last 10 ms of motion: closest to the real
+/// pointer on the Dell's touchpad (median 29 px off over a 45 s capture,
+/// against 148 px with one fixed gain).
+const TOUCHPAD_WINDOW: Duration = Duration::from_millis(10);
+
+/// One device's motion state.
+#[derive(Debug, Clone)]
+struct Track {
+    accel: Accel,
+    /// Recent (time, distance) of each motion line, for the finger speed.
+    recent: std::collections::VecDeque<(Instant, f64)>,
+    last_v: f64,
+}
 
 /// Where the pointer probably is: dead reckoning from relative motion.
 #[derive(Debug, Clone)]
@@ -329,34 +363,63 @@ pub struct Pointer {
     pub x: f64,
     pub y: f64,
     bounds: [f64; 4],
-    /// Gain per sway input identifier, from its libinput settings.
-    by_id: HashMap<String, f64>,
-    gain: HashMap<u32, f64>,
+    /// Per sway input identifier, from its libinput settings.
+    by_id: HashMap<String, Accel>,
+    dev: HashMap<u32, Track>,
     sent: Option<(Instant, (f64, f64))>,
 }
 
 impl Pointer {
     /// `bounds`: x0, y0, x1, y1 of the outputs; starts in the middle,
     /// unsent: the companion moves only once the pointer does.
-    pub fn new(bounds: [f64; 4], by_id: HashMap<String, f64>) -> Pointer {
+    pub fn new(bounds: [f64; 4], by_id: HashMap<String, Accel>) -> Pointer {
         let (x, y) = ((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0);
         Pointer {
             x,
             y,
             bounds,
             by_id,
-            gain: HashMap::new(),
+            dev: HashMap::new(),
             sent: Some((Instant::now(), (x, y))),
         }
     }
 
     pub fn dev(&mut self, n: u32, id: &str) {
-        let g = self.by_id.get(id).copied().unwrap_or(1.0);
-        self.gain.insert(n, g);
+        let accel = self.by_id.get(id).copied().unwrap_or(Accel::Gain(1.0));
+        self.dev.insert(n, Track { accel, recent: Default::default(), last_v: 0.0 });
     }
 
-    pub fn moved(&mut self, n: u32, dx: f64, dy: f64) {
-        let g = self.gain.get(&n).copied().unwrap_or(1.0);
+    /// Motion of device `n`, `at` when its line arrived.
+    pub fn moved(&mut self, n: u32, dx: f64, dy: f64, at: Instant) {
+        let t = self.dev.entry(n).or_insert_with(|| Track {
+            accel: Accel::Gain(1.0),
+            recent: Default::default(),
+            last_v: 0.0,
+        });
+        let g = match t.accel {
+            Accel::Gain(g) => g,
+            Accel::Touchpad(speed) => {
+                // A pause (finger lifted) starts the speed from rest.
+                if t.recent.back().is_some_and(|(p, _)| at.duration_since(*p) > Duration::from_millis(200)) {
+                    t.recent.clear();
+                    t.last_v = 0.0;
+                }
+                let d = dx.hypot(dy);
+                t.recent.retain(|(p, _)| at.duration_since(*p) <= TOUCHPAD_WINDOW);
+                t.recent.push_back((at, d));
+                let span = at.duration_since(t.recent[0].0).as_secs_f64().max(0.007);
+                let v = if t.recent.len() > 1 {
+                    t.recent.iter().skip(1).map(|r| r.1).sum::<f64>() / span
+                } else {
+                    d / 0.01
+                } * 25.4
+                    / 1000.0; // 1000-dpi units/s to mm/s
+                // libinput averages the factor from the last speed to this one (Simpson's rule).
+                let (a, b) = (t.last_v, v);
+                t.last_v = v;
+                speed * (touchpad_factor(a) + touchpad_factor(b) + 4.0 * touchpad_factor((a + b) / 2.0)) / 6.0
+            }
+        };
         self.put(self.x + dx * g, self.y + dy * g);
     }
 
@@ -380,22 +443,25 @@ impl Pointer {
     }
 }
 
-/// Gains from `swaymsg -r -t get_inputs`: libinput's speed for pointers
-/// (exact for the flat profile), times [`TOUCHPAD_GAIN`] for touchpads.
-pub fn gains(inputs_json: &str) -> HashMap<String, f64> {
+/// Acceleration per device from `swaymsg -r -t get_inputs`: 1 + speed for
+/// pointers (exact for the flat profile) and flat touchpads, libinput's
+/// curve for adaptive touchpads (its default).
+pub fn gains(inputs_json: &str) -> HashMap<String, Accel> {
     let Ok(serde_json::Value::Array(list)) = serde_json::from_str(inputs_json) else {
         return HashMap::new();
     };
     list.iter()
         .filter_map(|d| {
             let id = d["identifier"].as_str()?;
-            let speed = d["libinput"]["accel_speed"].as_f64().unwrap_or(0.0);
-            let g = match d["type"].as_str()? {
-                "touchpad" => TOUCHPAD_GAIN * (1.0 + speed),
-                "pointer" => 1.0 + speed,
+            let speed = d["libinput"]["accel_speed"].as_f64().unwrap_or(0.0).clamp(-1.0, 1.0);
+            let flat = d["libinput"]["accel_profile"].as_str() == Some("flat");
+            let a = match d["type"].as_str()? {
+                // libinput's speed_factor (filter-touchpad.c).
+                "touchpad" if !flat => Accel::Touchpad((speed + 1.0).powf(2.38) * 0.95 + 0.05),
+                "touchpad" | "pointer" => Accel::Gain((1.0 + speed).max(0.05)),
                 _ => return None,
             };
-            Some((id.to_string(), g.max(0.05)))
+            Some((id.to_string(), a))
         })
         .collect()
 }
@@ -463,7 +529,16 @@ mod linux {
             .name("freefall-takeover".into())
             .spawn(move || {
                 let b = bounds(&sway("get_outputs")).unwrap_or([0.0, 0.0, 1920.0, 1080.0]);
-                let pointer = POINTER.get_or_init(|| Mutex::new(Pointer::new(b, gains(&sway("get_inputs")))));
+                let pointer = POINTER.get_or_init(|| {
+                    let mut p = Pointer::new(b, gains(&sway("get_inputs")));
+                    // The devices as the relay names them, in case its `dev`
+                    // lines never come (a relay older than this client).
+                    let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
+                    for d in devices(&text) {
+                        p.dev(d.n, &d.sway_id());
+                    }
+                    Mutex::new(p)
+                });
                 let sink = crate::overlay::Sink::new();
                 let start = Instant::now();
                 let path = socket_path();
@@ -498,7 +573,7 @@ mod linux {
                                 if let Ok(mut p) = pointer.lock() {
                                     match &wire {
                                         Wire::Dev { n, id } => p.dev(*n, id),
-                                        Wire::Move { n, dx, dy } => p.moved(*n, *dx, *dy),
+                                        Wire::Move { n, dx, dy } => p.moved(*n, *dx, *dy, Instant::now()),
                                         _ => {}
                                     }
                                 }
@@ -677,7 +752,13 @@ mod linux {
                     m.retain(|n, line| !line.is_empty() || found.iter().any(|d| d.n == *n));
                 }
                 for d in found {
-                    let fresh = w.lock().is_ok_and(|mut m| m.insert(d.n, String::new()).is_none());
+                    // Never overwrite: the value is the `dev` line a client
+                    // gets when it connects (watch() fills it in).
+                    let fresh = w.lock().is_ok_and(|mut m| {
+                        let new = !m.contains_key(&d.n);
+                        m.entry(d.n).or_default();
+                        new
+                    });
                     if fresh {
                         let (c, w) = (c.clone(), w.clone());
                         std::thread::spawn(move || watch(d, c, w));
@@ -981,8 +1062,8 @@ H: Handlers=event0
             {"identifier":"1267:13101:T","type":"touchpad","libinput":{"accel_speed":0.0}},
             {"identifier":"1:1:K","type":"keyboard"}]"#;
         let g = gains(inputs);
-        assert!((g["2:1:PS/2_Generic_Mouse"] - 0.7).abs() < 1e-9);
-        assert_eq!(g["1267:13101:T"], TOUCHPAD_GAIN);
+        assert!(matches!(g["2:1:PS/2_Generic_Mouse"], Accel::Gain(x) if (x - 0.7).abs() < 1e-9));
+        assert_eq!(g["1267:13101:T"], Accel::Touchpad(1.0));
         assert!(!g.contains_key("1:1:K"));
         let outputs = r#"[{"name":"eDP-1","active":true,"rect":{"x":0,"y":0,"width":1920,"height":1200}},
                           {"name":"HDMI-A-1","active":false,"rect":{"x":0,"y":0,"width":0,"height":0}}]"#;
@@ -991,6 +1072,7 @@ H: Handlers=event0
         assert_eq!(bounds("[]"), None);
         assert_eq!(bounds("nope"), None);
 
+        let at = Instant::now();
         let mut p = Pointer::new(b, g);
         assert_eq!((p.x, p.y), (960.0, 600.0));
         assert_eq!(
@@ -999,19 +1081,47 @@ H: Handlers=event0
             "no jump before the pointer moves"
         );
         p.dev(8, "2:1:PS/2_Generic_Mouse");
-        p.moved(8, 100.0, -10.0);
+        p.moved(8, 100.0, -10.0, at);
         assert!((p.x - 1030.0).abs() < 1e-9 && (p.y - 593.0).abs() < 1e-9);
-        p.moved(99, 5000.0, 5000.0); // unknown device: gain 1, clamped to the output
+        p.moved(99, 5000.0, 5000.0, at); // unknown device: gain 1, clamped to the output
         assert_eq!((p.x, p.y), (1919.0, 1199.0));
 
         let t0 = Instant::now() + POINTER_EVERY;
         assert_eq!(p.due(t0), Some((1919.0, 1199.0)));
-        p.moved(99, -10.0, 0.0);
+        p.moved(99, -10.0, 0.0, at);
         assert_eq!(p.due(t0 + Duration::from_millis(10)), None, "too soon");
         assert_eq!(p.due(t0 + POINTER_EVERY), Some((1909.0, 1199.0)));
         assert_eq!(p.due(t0 + POINTER_EVERY * 3), None, "unchanged");
         p.put(400.0, 300.0); // the agent moved it
         assert_eq!((p.x, p.y), (400.0, 300.0));
         assert_eq!(p.due(t0 + POINTER_EVERY * 4), Some((400.0, 300.0)));
+    }
+
+    #[test]
+    fn a_touchpad_follows_libinputs_curve_slow_moves_less_fast_moves_more() {
+        // libinput 1.33's numbers: deceleration below 7 mm/s, the 0.9
+        // plateau to 130 mm/s, then up to 4.8 at 520 mm/s and above.
+        assert!((touchpad_factor(0.0) - 0.3 * 0.2968).abs() < 1e-9);
+        assert!((touchpad_factor(50.0) - 0.9 * 0.2968).abs() < 1e-9);
+        assert!((touchpad_factor(520.0) - 4.8 * 0.2968).abs() < 1e-9);
+        assert_eq!(touchpad_factor(2000.0), touchpad_factor(520.0));
+        let inputs = r#"[{"identifier":"T","type":"touchpad","libinput":{"accel_profile":"adaptive","accel_speed":0.0}},
+                         {"identifier":"F","type":"touchpad","libinput":{"accel_profile":"flat","accel_speed":0.5}}]"#;
+        let g = gains(inputs);
+        assert_eq!(g["F"], Accel::Gain(1.5));
+        // The same 400 units, in 8 ms steps: slowly (2 units a step), then fast (40).
+        let run = |step: f64| {
+            let mut p = Pointer::new([0.0, 0.0, 4000.0, 1000.0], g.clone());
+            p.dev(7, "T");
+            let t0 = Instant::now();
+            for i in 0..(400.0 / step) as u32 {
+                p.moved(7, step, 0.0, t0 + Duration::from_millis(8 * i as u64));
+            }
+            p.x - 2000.0
+        };
+        let (slow, fast) = (run(2.0), run(40.0));
+        // 2 units / 8 ms is 6.35 mm/s; 40 / 8 ms is 127 mm/s, on the plateau.
+        assert!(slow > 0.0 && slow < 0.9 * 0.2968 * 400.0, "slow {slow}");
+        assert!((fast - 0.9 * 0.2968 * 400.0).abs() < 3.0, "fast {fast}");
     }
 }
