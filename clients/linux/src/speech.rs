@@ -190,9 +190,10 @@ pub fn enable() -> Result<(), String> {
         ));
     }
     // shortcut: a killed client leaves its two WAVs (RAM, under 1 MB) until logout; sweep dead pids if that grows.
+    // Only XDG_RUNTIME_DIR: a fixed name under /tmp could be a symlink planted by another user.
     let out = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .ok_or("no XDG_RUNTIME_DIR: speech needs a private folder")?
         .join(format!("freefall-speech-{}", std::process::id()));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let (tx, rx) = mpsc::channel();

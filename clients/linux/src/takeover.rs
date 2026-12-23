@@ -182,6 +182,14 @@ pub fn watched(d: &Device) -> bool {
     d.bus != BUS_VIRTUAL && !d.sysfs.starts_with("/devices/virtual/input/")
 }
 
+/// The uid of the seat's active session, from logind's
+/// `/run/systemd/seats/seat0` (`ACTIVE_UID=1000`). None when no session is
+/// active.
+pub fn active_uid(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("ACTIVE_UID=")?.trim().parse().ok())
+}
+
 // ------------------------------------------------------------ events
 
 pub const EV_SYN: u16 = 0;
@@ -525,14 +533,41 @@ mod linux {
 
     // ------------------------------------------------------------ the relay
 
-    type Clients = Arc<Mutex<Vec<UnixStream>>>;
+    /// Each client with its uid (SO_PEERCRED).
+    type Clients = Arc<Mutex<Vec<(UnixStream, u32)>>>;
     type Watched = Arc<Mutex<BTreeMap<u32, String>>>;
 
-    fn broadcast(clients: &Clients, line: &str) {
+    /// The seat's active uid, `u32::MAX` for none; refreshed every 250 ms.
+    static ACTIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+    /// Send `line` to every client `to` accepts.
+    fn broadcast(clients: &Clients, line: &str, to: impl Fn(u32) -> bool) {
         if let Ok(mut c) = clients.lock() {
             // A client that can not keep up is dropped; it connects again.
-            c.retain_mut(|s| s.write_all(line.as_bytes()).is_ok());
+            c.retain_mut(|(s, uid)| !to(*uid) || s.write_all(line.as_bytes()).is_ok());
         }
+    }
+
+    /// Input goes only to the user whose session is in front: another user's
+    /// key timing is theirs.
+    fn in_front(uid: u32) -> bool {
+        uid != u32::MAX && uid == ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn peer_uid(s: &UnixStream) -> Option<u32> {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED fills one ucred.
+        let rc = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(cred.uid)
     }
 
     /// The listening socket, from systemd (`LISTEN_FDS`).
@@ -581,7 +616,7 @@ mod linux {
         if let Ok(mut w) = watched.lock() {
             w.insert(d.n, dev.clone());
         }
-        broadcast(&clients, &dev);
+        broadcast(&clients, &dev, |_| true);
         eprintln!("freefall-input-relay: watching {path} ({})", d.name);
         let mut mapper = Mapper::new(d.n, resolution(&f));
         // struct input_event: a timeval, then u16 type, u16 code, i32 value.
@@ -600,7 +635,7 @@ mod linux {
                 mapper.feed(typ, code, value, &mut out);
             }
             for w in out.drain(..) {
-                broadcast(&clients, &w.line());
+                broadcast(&clients, &w.line(), in_front);
             }
         }
         eprintln!("freefall-input-relay: {path} is gone");
@@ -622,6 +657,17 @@ mod linux {
         };
         let clients: Clients = Arc::default();
         let watched: Watched = Arc::default();
+        // Not read per event: mice send about 1000 a second.
+        std::thread::spawn(|| {
+            loop {
+                let text = std::fs::read_to_string("/run/systemd/seats/seat0").unwrap_or_default();
+                ACTIVE.store(
+                    active_uid(&text).unwrap_or(u32::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
         let (c, w) = (clients.clone(), watched.clone());
         std::thread::spawn(move || {
             loop {
@@ -642,6 +688,7 @@ mod linux {
         });
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
+            let Some(uid) = peer_uid(&s) else { continue };
             let _ = s.set_nonblocking(true);
             // Locked until the client is in: a `dev` line sent meanwhile waits
             // for it instead of getting lost.
@@ -651,7 +698,7 @@ mod linux {
                 .map(|w| w.values().cloned().collect())
                 .unwrap_or_default();
             if s.write_all(known.as_bytes()).is_ok() {
-                c.push(s);
+                c.push((s, uid));
             }
         }
         0
@@ -694,6 +741,15 @@ N: Name=\"Lid Switch\"
 S: Sysfs=/devices/LNXSYSTM:00/LNXSYBUS:00/PNP0C0D:00/input/input0
 H: Handlers=event0
 ";
+
+    #[test]
+    fn active_uid_reads_loginds_seat_file() {
+        let seat = "# This is private data. Do not parse.\nIS_SEAT0=1\nACTIVE=4\nACTIVE_UID=1000\nUIDS=1000 1001\n";
+        assert_eq!(active_uid(seat), Some(1000));
+        assert_eq!(active_uid("IS_SEAT0=1\nCAN_TTY=1\n"), None); // greeter, no session in front
+        assert_eq!(active_uid("ACTIVE_UID=\n"), None);
+        assert_eq!(active_uid(""), None);
+    }
 
     #[test]
     fn devices_parse_and_the_agents_virtual_ones_are_skipped() {
