@@ -1403,10 +1403,17 @@ class Drawings:
                     kept.append((kind, lay, top))
                     room -= bh + (8 if kept[1:] else 0)
                     continue
-                avail = room - (8 if kept else 0) - top
-                if lay is not None and kind != "code" and avail > 30:
-                    lay.set_height(int(avail * Pango.SCALE))
-                    lay.set_ellipsize(Pango.EllipsizeMode.END)
+                avail = room - (8 if kept else 0) - top - (16 if kind == "code" else 0)
+                if lay is not None and avail > 30:
+                    if kind == "code":
+                        # Pango's height limit stops at the first newline: cut lines by hand.
+                        lines = lay.get_text().split("\n")
+                        while len(lines) > 1 and lay.get_pixel_size()[1] > avail:
+                            lines.pop()
+                            lay.set_text("\n".join(lines) + "\n…", -1)
+                    else:
+                        lay.set_height(int(avail * Pango.SCALE))
+                        lay.set_ellipsize(Pango.EllipsizeMode.END)
                     kept.append((kind, lay, top))
                 break
             blocks = kept

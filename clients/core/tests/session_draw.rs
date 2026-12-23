@@ -238,3 +238,18 @@ fn one_esc_clears_the_drawings_and_tells_the_brain() {
     );
     assert!(!c.stopped(), "one Esc only clears");
 }
+
+#[test]
+fn esc_twice_still_stops_when_the_brain_is_gone() {
+    let (mut c, mut brain, _h, _shown, _) = session(Mode::Guide, false, true);
+    run(&mut brain, &mut c, Mode::Guide, &["box 10 10 20 20 keep"]);
+    drop(brain);
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    let _ = c.on_user_event(esc(1.0));
+    let _ = c.on_user_event(esc(1.1));
+    assert!(c.stopped(), "the drawings' draw.event failing must not skip the stop");
+}

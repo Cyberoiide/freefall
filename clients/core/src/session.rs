@@ -989,9 +989,13 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        // One Esc clears every drawing; Esc twice still stops everything.
-        if e.kind == (safety::UserEventKind::KeyDown { escape: true }) && e.tag != safety::EVENT_TAG {
-            self.clear_drawings(true)?;
+        // One Esc clears every drawing; Esc twice still stops everything. A
+        // brain that cannot hear it must not keep the stop below from running.
+        if e.kind == (safety::UserEventKind::KeyDown { escape: true })
+            && e.tag != safety::EVENT_TAG
+            && let Err(err) = self.clear_drawings(true)
+        {
+            self.log.push(format!("draw.event not sent: {err}"));
         }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
