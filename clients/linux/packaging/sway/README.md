@@ -10,6 +10,8 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
   countdown (at most 10 s): **Super+Y** does it, **Super+Shift+N** or **Super+Escape** cancels it, and the
   countdown running out cancels it. A yes in the first 0.5 s, or right after the agent's own input, does not count.
 - **Super+Shift+Z** switches Live mode on and off (below). `--live` starts the client with Live on.
+- **Super+Shift+F** turns Freefall off and on. Off stops the companion, the client (no screen capture, no
+  microphone) and the brain; on starts them again, and so does the next login.
 - Mouse and keys go through the RemoteDesktop portal of xdg-desktop-portal-luminous (`luminous-user.sh`
   installs it for one user, no root). The portal remembers the screen and "AlwaysAllow" for `ai.freefall.app`.
 - Screenshots come from `grim` (install it), one fresh capture per frame: luminous's PipeWire stream can stop
