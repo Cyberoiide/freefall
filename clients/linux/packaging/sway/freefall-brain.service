@@ -9,6 +9,9 @@ ExecStart=%h/Developer/freefall/.venv/bin/freefall serve --runs-dir %h/.local/st
 Environment=ANTHROPIC_API_KEY=magpie-local
 # Live mode's key (GEMINI_API_KEY=...), mode 600, never in git (MYS-404).
 EnvironmentFile=-%h/.local/state/freefall/secrets.env
+# Ready only once the port answers: the client (After= this) then connects on its
+# first try instead of failing and spending one of its 3 start tries. Waits 30 s at most.
+ExecStartPost=/usr/bin/bash -c 'for _ in {1..300}; do (: </dev/tcp/127.0.0.1/8765) 2>/dev/null && exit 0; sleep 0.1; done; exit 1'
 Restart=on-failure
 RestartSec=2
 
