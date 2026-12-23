@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::draw;
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -21,6 +22,8 @@ use crate::protocol::brain::Speaker;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
+
+mod drawing;
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -37,6 +40,9 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// Fork (MYS-410): send the `draw` capability and show draw lines and
+    /// `point` through `notify` (the sway overlay). `--listen` only.
+    pub draw: bool,
 }
 
 impl ClientConfig {
@@ -49,6 +55,7 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            draw: false,
         }
     }
 }
@@ -232,6 +239,8 @@ pub struct Client<T: Transport> {
     confirm: Option<PendingConfirm>,
     /// Fork: when the agent last posted input (a yes right after is not the user's).
     last_post: Option<Instant>,
+    /// Fork: the drawings on the overlay, with the client's limits.
+    board: draw::Board,
 }
 
 impl<T: Transport> Client<T> {
@@ -266,6 +275,7 @@ impl<T: Transport> Client<T> {
             fly_ms: 0,
             confirm: None,
             last_post: None,
+            board: draw::Board::default(),
         }
     }
 
@@ -314,6 +324,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.draw {
+            capabilities.push("draw".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -657,6 +670,7 @@ impl<T: Transport> Client<T> {
                     self.tell(json!({ "ev": "hearing", "active": a.active }));
                 }
             }
+            BrainEvent::InkDraw(d) => self.ink(d),
             BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -720,6 +734,12 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        // Drawings never post input: shown in every mode, Guide included.
+        if self.cfg.draw
+            && let Some(show) = draw::parse(&c.line)
+        {
+            return self.show_drawing(c, show.map_err(|e| format!("bad_command: {e}"))?);
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if let Line::Type { text } | Line::TypeElement { text, .. } = &line
@@ -969,6 +989,14 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // One Esc clears every drawing; Esc twice still stops everything. A
+        // brain that cannot hear it must not keep the stop below from running.
+        if e.kind == (safety::UserEventKind::KeyDown { escape: true })
+            && e.tag != safety::EVENT_TAG
+            && let Err(err) = self.clear_drawings(true)
+        {
+            self.log.push(format!("draw.event not sent: {err}"));
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);

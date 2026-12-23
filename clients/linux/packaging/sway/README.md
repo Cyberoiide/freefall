@@ -26,6 +26,15 @@ This fork makes the Linux client drive the mouse and keyboard on sway, by voice:
   100 MB each). Install the voices once with `speech-setup.sh` (about 150 MB to `~/.local/share/freefall/speech`,
   each file checked against its SHA-256), then add `--speak` to `ExecStart` in `freefall-client.service`.
   `speech-setup.sh --en en_US-joe-medium --fr fr_FR-siwis-medium` changes a voice (the script lists the voices it knows); restart `freefall-client` after.
+- Drawing (MYS-410): `--listen` sends the `draw` capability and the overlay draws what the Mac draws: the answer
+  card, note cards, boxes, circles, arrows, steps, labels, ink, and Guide's `point` (the companion flies there, with
+  a label and a box around an element). The overlay takes no clicks, so the answer card's Copy and close are keys:
+  `echo copy > $XDG_RUNTIME_DIR/freefall.ctl` copies the answer (`wl-copy`), `echo clear > ...` clears the drawings
+  (one Esc; the brain hears it), and Super+Escape clears and stops. An answer fades after a reading time (20 s to
+  2 min) and one too long for the card is cut, with a note that Copy takes all of it. Suggested keys, not in
+  `freefall.sway` yet: `bindsym $mod+c exec ... 'echo copy > ...'` and `bindsym $mod+x exec ... 'echo clear > ...'`.
+  `freefall-overlay --render EVENTS.jsonl OUT.png` draws the overlay offscreen (no compositor needed).
+- `--mode guide` explains, points and draws, and never acts.
 
 Setup: build luminous from the AUR with `makepkg`, then
 

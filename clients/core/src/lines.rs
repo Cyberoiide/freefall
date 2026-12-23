@@ -17,9 +17,11 @@
 //!
 //! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
 //! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! and docs/draw.md) is not implemented on Windows yet: it does not send the
+//! `draw` capability, so the brain sends it only `point` and the v1 ink lines.
+//! Fork (MYS-410): the Linux `--listen` client sends `draw`; its session parses
+//! draw lines in [`crate::draw`] before this grammar and shows them on the
+//! sway overlay (`session/drawing.rs`).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -200,7 +202,7 @@ fn tokens(rest: &str) -> impl Iterator<Item = &str> {
 
 /// A whole or decimal number in the i32 range, rounded half to even like the
 /// Python and Swift parsers. No exponents.
-fn int(tok: Option<&str>) -> Result<i64, String> {
+pub(crate) fn int(tok: Option<&str>) -> Result<i64, String> {
     let t = tok.ok_or("missing number")?;
     let unsigned = t.strip_prefix('-').unwrap_or(t);
     let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
@@ -239,7 +241,7 @@ fn is_quoted(s: &str) -> bool {
 /// The text of a line: quoted (`"` or `'`, with `\\ \" \' \n \t` escapes) or as
 /// written. An unknown escape stays as it is, so the client types exactly the
 /// text the brain checked.
-fn unquote(s: &str) -> Result<String, String> {
+pub(crate) fn unquote(s: &str) -> Result<String, String> {
     let s = s.trim();
     let Some(quote) = s.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return Ok(s.into());

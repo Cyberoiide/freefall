@@ -12,6 +12,8 @@
 //! - `confirm-yes` / `confirm-no`: answer the confirmation on screen
 //! - `live`: Live mode on or off (fork, MYS-404): the microphone streams to
 //!   a realtime model that acts while the user talks
+//! - `clear`: clear the drawings, as one Esc (fork, MYS-410)
+//! - `copy`: copy the answer card's text (fork, MYS-410; the overlay runs `wl-copy`)
 //! - `text REQUEST`: a typed request
 //!
 //! The microphone (`pw-record`, PCM16 24 kHz mono) records while the client
@@ -69,6 +71,8 @@ pub enum Ctl {
     ConfirmYes,
     ConfirmNo,
     Live,
+    Clear,
+    Copy,
     Text(String),
 }
 
@@ -83,6 +87,8 @@ pub fn parse(line: &str) -> Option<Ctl> {
         "confirm-yes" => Some(Ctl::ConfirmYes),
         "confirm-no" => Some(Ctl::ConfirmNo),
         "live" => Some(Ctl::Live),
+        "clear" => Some(Ctl::Clear),
+        "copy" => Some(Ctl::Copy),
         "text" if !rest.trim().is_empty() => Some(Ctl::Text(rest.trim().to_string())),
         _ => None,
     }
@@ -145,6 +151,17 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                             .is_err()
                         {
                             return;
+                        }
+                    }
+                    Some(Ctl::Clear) => {
+                        if stop.send(Signal::Escape).is_err() {
+                            return;
+                        }
+                    }
+                    // The overlay holds the answer it shows; it copies it.
+                    Some(Ctl::Copy) => {
+                        if let Some(sink) = crate::overlay::Sink::new() {
+                            sink.send(&serde_json::json!({ "ev": "draw.copy" }));
                         }
                     }
                     Some(_) if live => {}
@@ -421,6 +438,8 @@ mod tests {
         assert_eq!(parse("stop"), Some(Ctl::Stop));
         assert_eq!(parse("confirm-yes"), Some(Ctl::ConfirmYes));
         assert_eq!(parse("confirm-no\n"), Some(Ctl::ConfirmNo));
+        assert_eq!(parse("clear"), Some(Ctl::Clear));
+        assert_eq!(parse("copy"), Some(Ctl::Copy));
         assert_eq!(parse("text open firefox"), Some(Ctl::Text("open firefox".into())));
         assert_eq!(parse("text   "), None);
         assert_eq!(parse("rm -rf"), None);
