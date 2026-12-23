@@ -494,6 +494,25 @@ def test_lines_planned_early_are_checked_against_the_focus_at_the_release(monkey
     asyncio.run(run())
 
 
+def test_an_early_plan_dropped_before_its_first_step_leaves_no_task(monkeypatch):
+    """cancel_spec can cancel the job in the same loop turn start() made it:
+    plan() then never runs, and its task must still vanish (it used to stay,
+    active and hidden, and showed later as a stopped task with the words)."""
+    fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await s.start("click the send button", user=True, release=asyncio.Event())
+            s.job.cancel()
+            await asyncio.gather(s.job, return_exceptions=True)
+            await asyncio.sleep(0)  # the job's done callbacks
+            assert s.current is None and s.held_task is None and not s.tasks.list()
+            await s.stop()
+            assert not s.tasks.list() and not s.stopped
+
+    asyncio.run(run())
+
+
 def test_an_early_plan_held_too_long_is_planned_again(monkeypatch):
     stt = CountingSTT(text="click the send button")
     monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)

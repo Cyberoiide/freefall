@@ -75,8 +75,8 @@ class Speculation:
     started: float = field(default_factory=time.monotonic)
 
 
-# An early plan older than this is planned again: its safety verdicts and
-# targets were for the screen then (dispatch.stale trusts a frame this long).
+# An early plan older than this is planned again: its targets were for the
+# screen then (dispatch.stale trusts a frame this long).
 SPEC_MAX_AGE_S = 1.5
 
 
@@ -1288,10 +1288,22 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
+        self.job = asyncio.create_task(self.plan(b, t, routine, release))
         if release is not None:
             self.held_task = t.id
-        self.job = asyncio.create_task(self.plan(b, t, routine, release))
+            # A callback, not plan()'s except: a job cancelled before its first
+            # step never runs plan() at all, and its task must vanish too.
+            self.job.add_done_callback(lambda job, tid=t.id: release.is_set() or self.forget_held(tid))
         return self.describe(t)
+
+    def forget_held(self, task_id):
+        """An early plan dropped before the release: as if it never existed."""
+        if self.current == task_id:
+            self.current = None
+        if self.held_task == task_id:
+            self.held_task = None
+        self.user_tasks.discard(task_id)
+        self.tasks.remove(task_id)
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1387,13 +1399,7 @@ class Session:
                 early_run.cancel()
                 await asyncio.gather(early_run, return_exceptions=True)
                 self.planning = None
-                if self.current == t.id:
-                    self.current = None
-                if self.held_task == t.id:
-                    self.held_task = None
-                self.user_tasks.discard(t.id)
-                self.tasks.remove(t.id)
-                raise
+                raise  # start()'s callback forgets the task
             if self.held_task == t.id:
                 self.held_task = None
         try:
