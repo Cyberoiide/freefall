@@ -18,3 +18,12 @@ systemctl --user daemon-reload
 systemctl --user restart freefall-overlay.service freefall-brain.service freefall-client.service
 swaymsg reload >/dev/null
 echo "installed: press Super+Z and talk, it acts when you stop. Super+Escape stops. Logs: journalctl --user -fu freefall-client"
+# The relay runs from root-owned copies that only input-relay-install.sh updates (MYS-408).
+S="$ROOT/clients/linux/packaging/sway" E=/etc/systemd/system
+if [ -e /usr/local/libexec/freefall-input-relay ] && ! {
+  cmp -s "$ROOT/clients/target/release/freefall-input-relay" /usr/local/libexec/freefall-input-relay &&
+    cmp -s "$S/freefall-input.service" "$E/freefall-input.service" &&
+    sed "s|@USER@|$(id -un)|" "$S/freefall-input.socket" | cmp -s - "$E/freefall-input.socket"
+}; then
+  echo "input relay changed: run sudo $S/input-relay-install.sh" >&2
+fi
