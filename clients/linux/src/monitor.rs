@@ -377,6 +377,22 @@ mod tests {
     }
 
     #[test]
+    fn one_escape_from_the_stop_key_is_one_esc_in_a_joined_monitor() {
+        // Fork (MYS-410): sway's bound Esc sends one Esc (clears drawings);
+        // a second one soon after is Esc twice.
+        let (keys, keys_tx) = ChannelMonitor::new();
+        let (file, _file_tx) = ChannelMonitor::new();
+        let mut m = ChannelMonitor::join(vec![keys, file]).unwrap();
+        keys_tx.send(Signal::Escape).unwrap();
+        let once = m.drain();
+        assert_eq!(once.len(), 1);
+        let mut arbiter = InputArbiter::new();
+        assert!(!kills(&once, &mut arbiter), "one Esc does not stop");
+        keys_tx.send(Signal::Escape).unwrap();
+        assert!(kills(&m.drain(), &mut arbiter), "a second Esc stops");
+    }
+
+    #[test]
     fn the_stop_methods_are_named_plainly() {
         let none = StopMethods::default();
         assert_eq!(none.lines(), vec!["stop: no way to stop the agent is active"]);
