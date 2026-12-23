@@ -493,6 +493,9 @@ class Brain:
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        # Set by the session that planned this task before the user finished:
+        # no command runs until it is set.
+        self.release: asyncio.Event | None = None
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -1815,13 +1818,26 @@ class Brain:
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
+        # Lines written before the session confirmed the request (`release`)
+        # are planned and checked only when they run: focus, the app in
+        # front and held keys may have changed in between.
+        deferred = self.release is not None and not self.release.is_set()
+        refreshed = False
 
         async def dispatcher() -> None:
+            nonlocal refreshed
             while True:
                 item = await queue.get()
                 if item is None:
                     return
                 cmd, timing, assessment, plan = item
+                if self.release is not None:
+                    await self.release.wait()  # planned before the request was confirmed (server/session.py)
+                if deferred and not refreshed:
+                    # Nothing was planned this turn yet: start from the state now.
+                    refreshed = True
+                    self._planned_held = set(self.gate.held)
+                    self._plan_app = await self.front_bundle()
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
@@ -1888,11 +1904,14 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-                plan = self._plan(p)
-                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                assessments.append(assessment)
-                queue.put_nowait((p, t, assessment, plan))
+                if deferred:
+                    queue.put_nowait((p, t, None, None))  # _dispatch plans and checks it after the release
+                else:
+                    context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                    plan = self._plan(p)
+                    assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+                    assessments.append(assessment)
+                    queue.put_nowait((p, t, assessment, plan))
                 if p.verb == "done":
                     done_queued = True
 
@@ -1989,6 +2008,8 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cache_read_tokens=getattr(pt, "cache_read_tokens", None),
+            cache_write_tokens=getattr(pt, "cache_write_tokens", None),
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,

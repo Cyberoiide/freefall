@@ -170,6 +170,9 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Prompt cache (Anthropic): tokens read from it and written to it.
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False

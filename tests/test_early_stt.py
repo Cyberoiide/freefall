@@ -10,7 +10,8 @@ import pytest
 from freefall.audio.early import EarlyTranscriber, early_enabled
 from freefall.audio.voice import VoicePipeline
 from freefall.config import Config
-from test_server import HEADER, client, send, until
+from freefall.providers.fake import FakeProvider
+from test_server import HEADER, ack, client, send, until
 
 RATE = 24000
 
@@ -281,16 +282,16 @@ def test_voice_pipeline_transcribes_the_final_during_the_hangover():
     assert len(stt.calls) == 1, stt.calls
 
 
-def test_nothing_is_planned_or_run_before_push_to_talk_is_released(monkeypatch):
-    """The early transcript is ready while the talk keys are still held, but
-    it only waits: no task, no plan, no command and no confirmation reaches
-    the client until input.audio.end, and none if the recording is dropped."""
+def test_nothing_is_shown_or_run_before_push_to_talk_is_released(monkeypatch):
+    """The early transcript is ready while the talk keys are still held. It
+    may be planned (plan_early), but no task, command, label or confirmation
+    reaches the client until input.audio.end."""
     stt = CountingSTT(text="click the send button")
     monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
 
     async def run():
         async with client() as (ws, s):
-            s.cfg.stt_early = "on"
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
             seq = 1
             for chunk in (voiced(600), quiet(400)):
                 for i in range(0, len(chunk), 960):
@@ -306,11 +307,249 @@ def test_nothing_is_planned_or_run_before_push_to_talk_is_released(monkeypatch):
             acting = {"task.updated", "computer.commands", "confirm.request", "computer.label.updated"}
             assert not acting & set(seen), seen
             assert len(stt.calls) == 1 and s.early is not None and s.early._task.done()
-            assert s.job is None and s.transcription is None and not s.tasks.list()
-            # Released: now, and only now, the request starts.
+            assert s.spec is not None and s.transcription is None
+            # MCP clients do not see it either.
+            assert await s.call("tasks") == []
+            with pytest.raises(ValueError, match="unknown task"):
+                await s.call("task_status", id=s.held_task)
+            # Released: now, and only now, the request shows.
             await send(ws, "input.audio.end")
             await until(ws, "task.updated", title="click the send button")
             assert len(stt.calls) == 1
+
+    asyncio.run(run())
+
+
+def fake_planner(monkeypatch, script='click 10 10\ndone "ok"\n'):
+    planner = FakeProvider(script=script)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: planner)
+    return planner
+
+
+async def talk(ws, *chunks, seq=1):
+    for chunk in chunks:
+        for i in range(0, len(chunk), 960):
+            await ws.send(HEADER.pack(2, 0, seq) + chunk[i : i + 960])
+            seq += 1
+            await asyncio.sleep(0)
+    return seq
+
+
+def test_the_early_plan_runs_once_the_release_confirms_it(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert len(planner.calls) == 1  # planned in the pause
+            job = s.job
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", title="click the send button")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "click 10 10"
+            await ack(ws, c)
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])  # done "ok"
+            await until(ws, "task.updated", state="done")
+            assert s.job is job and len(planner.calls) == 1 and len(stt.calls) == 1
+            assert [t.title for t in s.tasks.list()] == ["click the send button"]
+
+    asyncio.run(run())
+
+
+def test_talking_again_drops_the_early_plan(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            seq = await talk(ws, voiced(500), quiet(400))
+            await asyncio.sleep(0.2)
+            first = s.spec
+            assert first is not None and len(planner.calls) == 1
+            await talk(ws, voiced(400), seq=seq)  # "... and then send it"
+            assert s.spec is not first
+            await asyncio.wait_for(asyncio.gather(first.job, return_exceptions=True), 3)
+            assert not s.tasks.list() and s.current is None
+            stt.text = "click the send button and close it"
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", title="click the send button and close it")
+            assert [t.title for t in s.tasks.list()] == ["click the send button and close it"]
+
+    asyncio.run(run())
+
+
+def test_a_stop_while_the_early_plan_waits_leaves_no_task(monkeypatch):
+    stt = CountingSTT(text="delete everything")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    fake_planner(monkeypatch, script="press cmd+delete\n")
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is not None
+            await s.stop(notify=False)
+            assert s.spec is None and s.current is None and not s.tasks.list()
+            await send(ws, "input.audio.end")
+            assert (await until(ws, "error"))["code"] == "audio_empty"
+
+    asyncio.run(run())
+
+
+def test_a_typed_request_while_the_early_plan_waits_replaces_it_quietly(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is not None
+            await send(ws, "input.text.append", text="click the cancel button")
+            seen = []
+            async with asyncio.timeout(3):
+                while not seen or seen[-1][0] != "task.updated":
+                    event = json.loads(await ws.recv())
+                    seen.append((event["type"], event["data"]))
+            assert seen[-1][1]["title"] == "click the cancel button"
+            assert ("computer.label.updated", {"label": "Paused"}) not in seen, seen
+            assert [t.title for t in s.tasks.list()] == ["click the cancel button"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("said", ["stop", "scroll down"])
+def test_stop_words_and_instant_commands_are_not_planned_early(monkeypatch, said):
+    stt = CountingSTT(text=said)
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is None and s.job is None and not planner.calls
+
+    asyncio.run(run())
+
+
+def test_a_stop_right_after_the_release_also_stops_the_early_run(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            spec, showing, publish = s.spec, asyncio.Event(), s.publish_tasks
+
+            async def slow_publish(*a, **kw):
+                showing.set()
+                await asyncio.sleep(0.3)
+                return await publish(*a, **kw)
+
+            s.publish_tasks = slow_publish
+            spec.release.set()  # confirmed ...
+            await asyncio.wait_for(showing.wait(), 2)
+            spec.job.cancel()  # ... and stopped while the task is being shown
+            await asyncio.gather(spec.job, return_exceptions=True)
+            runs = [t for t in asyncio.all_tasks() if t.get_coro().__qualname__.endswith("Brain.run")]
+            assert not runs, runs
+
+    asyncio.run(run())
+
+
+def test_lines_planned_early_are_checked_against_the_focus_at_the_release(monkeypatch):
+    """The planner writes `press space` while a text field has focus; focus
+    moves to a Delete button before the talk ends. The gate must judge the
+    line on the Delete button (it asks), not on the old field (it allows)."""
+    stt = CountingSTT(text="submit the search field")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch, script='press space\ndone "ok"\n')
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await send(ws, "client.state", ax_focus=dict(role="AXTextField", title="Search"))
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is not None and len(planner.calls) == 1  # written before the release
+            await send(ws, "client.state", ax_focus=dict(role="AXButton", title="Delete"))
+            await send(ws, "input.audio.end")
+            finished = await until(ws, "computer.safety.finished")
+            assert finished["outcome"] == "confirm" and "Delete" in finished["reason"], finished
+
+    asyncio.run(run())
+
+
+def test_an_early_plan_dropped_before_its_first_step_leaves_no_task(monkeypatch):
+    """cancel_spec can cancel the job in the same loop turn start() made it:
+    plan() then never runs, and its task must still vanish (it used to stay,
+    active and hidden, and showed later as a stopped task with the words)."""
+    fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            await s.start("click the send button", user=True, release=asyncio.Event())
+            s.job.cancel()
+            await asyncio.gather(s.job, return_exceptions=True)
+            await asyncio.sleep(0)  # the job's done callbacks
+            assert s.current is None and s.held_task is None and not s.tasks.list()
+            await s.stop()
+            assert not s.tasks.list() and not s.stopped
+
+    asyncio.run(run())
+
+
+def test_an_early_plan_held_too_long_is_planned_again(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    monkeypatch.setattr("freefall.server.session.SPEC_MAX_AGE_S", 0.0)
+    planner = fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", True
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is not None and len(planner.calls) == 1
+            await send(ws, "input.audio.end")
+            await until(ws, "task.updated", title="click the send button")
+            assert len(planner.calls) == 2  # the screen may have changed: planned on a fresh look
+            assert [t.title for t in s.tasks.list()] == ["click the send button"]
+
+    asyncio.run(run())
+
+
+def test_plan_early_is_off_by_default_and_a_cloned_repo_cannot_turn_it_on():
+    from freefall.config import CWD_CONFIG_UNTRUSTED
+
+    assert Config().plan_early is False and "plan_early" in CWD_CONFIG_UNTRUSTED
+
+
+def test_plan_early_off_only_transcribes(monkeypatch):
+    stt = CountingSTT(text="click the send button")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    planner = fake_planner(monkeypatch)
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.stt_early, s.cfg.plan_early = "on", False
+            await talk(ws, voiced(600), quiet(400))
+            await asyncio.sleep(0.2)
+            assert s.spec is None and not planner.calls and len(stt.calls) == 1
 
     asyncio.run(run())
 

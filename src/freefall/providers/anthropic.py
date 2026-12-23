@@ -9,6 +9,17 @@ from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
 
+# Models that think before they answer unless told not to (adaptive
+# thinking is their default). A planner line is short: thinking first cost
+# 2 to 4 s before the first command (MYS-405), so turn it off. Matched on the
+# model id as gateways name it too ("central/bedrock/...claude-sonnet-5-5").
+THINKING_OFF = {"haiku-5-5": {"type": "disabled"}, "sonnet-5-5": {"type": "between_tools"}}
+
+
+def thinking_off(model: str) -> dict | None:
+    name = model.lower().replace(".", "-")
+    return next((v for k, v in THINKING_OFF.items() if k in name), None)
+
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
@@ -26,6 +37,8 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
+    if thinking := thinking_off(model):
+        payload["thinking"] = thinking
     if system:
         # Fork: cache the long planner prompt. A cache hit skips most of the
         # prefill: about 1.5 s instead of several to the first command.
@@ -81,6 +94,8 @@ class AnthropicProvider:
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
                 self.timing.input_tokens = usage.get("input_tokens")
+                self.timing.cache_read_tokens = usage.get("cache_read_input_tokens")
+                self.timing.cache_write_tokens = usage.get("cache_creation_input_tokens")
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":

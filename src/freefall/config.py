@@ -106,6 +106,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        "plan_early",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -263,7 +264,12 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
-
+    # With an early transcript, start planning it in that pause too: the
+    # planner works while push to talk ends, nothing shows or runs before it
+    # does. Off by default: the planner then gets the screen and the words so
+    # far before the user is done, even when they go on (planned again, one
+    # more call) or drop the recording.
+    plan_early: bool = False
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
