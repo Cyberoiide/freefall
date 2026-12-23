@@ -17,7 +17,9 @@ bindsym --no-repeat $mod+y exec timeout 1 sh -c 'echo confirm-yes > "$XDG_RUNTIM
 bindsym --no-repeat $mod+Shift+n exec timeout 1 sh -c 'echo confirm-no > "$XDG_RUNTIME_DIR/freefall.ctl"'
 # Super+Shift+F: Freefall off or on. Off stops the companion, the client
 # (so no screen capture and no microphone) and the brain. Login turns it on.
-bindsym --no-repeat $mod+Shift+f exec sh -c 'if systemctl --user is-active -q freefall-client.service; then systemctl --user stop freefall-client.service freefall-overlay.service freefall-brain.service; else systemctl --user start freefall-overlay.service freefall-client.service; fi'
+# Any unit running counts as on (the client may be between crash restarts).
+# On clears the failed state first, so a unit that hit its start limit starts again.
+bindsym --no-repeat $mod+Shift+f exec sh -c 'if systemctl --user is-active -q freefall-client.service freefall-overlay.service freefall-brain.service; then systemctl --user stop freefall-client.service freefall-overlay.service freefall-brain.service; else systemctl --user reset-failed freefall-client.service freefall-overlay.service freefall-brain.service; systemctl --user start freefall-overlay.service freefall-client.service; fi'
 # Start the client once sway has exported WAYLAND_DISPLAY to systemd (sway
 # here never reaches graphical-session.target).
 exec sh -c 'sleep 3; systemctl --user start freefall-overlay.service freefall-client.service'
