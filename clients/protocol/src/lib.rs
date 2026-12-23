@@ -441,6 +441,10 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    /// Fork (MYS-404): Live mode's state, transcripts and voice activity.
+    LiveState(brain::LiveState),
+    LiveTranscript(brain::LiveTranscript),
+    LiveActivity(brain::LiveActivity),
     Other(String),
 }
 
@@ -469,6 +473,15 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            // Shown only: one a newer brain words otherwise stays `Other`
+            // instead of ending the session.
+            ev::LIVE_STATE => data(&env).map_or_else(|_| BrainEvent::Other(env.kind.clone()), BrainEvent::LiveState),
+            ev::LIVE_TRANSCRIPT => {
+                data(&env).map_or_else(|_| BrainEvent::Other(env.kind.clone()), BrainEvent::LiveTranscript)
+            }
+            ev::LIVE_ACTIVITY => {
+                data(&env).map_or_else(|_| BrainEvent::Other(env.kind.clone()), BrainEvent::LiveActivity)
+            }
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -526,6 +539,13 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
+        );
+        let said = r#"{"type":"live.transcript","data":{"role":"user","text":"open it","final":true}}"#;
+        assert!(matches!(BrainEvent::parse(said).unwrap(), BrainEvent::LiveTranscript(t) if t.text == "open it"));
+        let newer = r#"{"type":"live.activity","data":{"who":"user","active":true,"new_field":1}}"#;
+        assert_eq!(
+            BrainEvent::parse(newer).unwrap(),
+            BrainEvent::Other("live.activity".into())
         );
     }
 }

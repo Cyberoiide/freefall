@@ -672,6 +672,33 @@ def test_live_refusal_names_the_speech_model_in_use():
     assert "Voice stays on this Mac" not in last["data"]["error"]
 
 
+def test_live_allowed_lets_live_run_beside_an_on_device_speech_model(monkeypatch):
+    """Fork (MYS-404): live_allowed opts in to Live with an on-device speech
+    model; the whisper-local switch ("Voice stays on this Mac") still refuses."""
+    from freefall.server.session import LiveStartError, Session
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    class WS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, msg):
+            self.sent.append(json.loads(msg))
+
+    async def run(stt):
+        ws = WS()
+        s = Session(Config(stt=stt, live_allowed=True, live_provider="gemini-live:gemini-4-live"), ws=ws)
+        with pytest.raises((ValueError, LiveStartError)):
+            await s.live_start()
+        return ws.sent[-1]["data"]["error"]
+
+    # Past the voice check: it fails on the missing key instead.
+    assert "Gemini API key" in asyncio.run(run("parakeet:v3"))
+    assert "Voice stays on this Mac is on" in asyncio.run(run("whisper-local"))
+
+
 def test_instant_commands_never_open_live_while_voice_stays_local():
     """Instant commands (no model) run next to the Live refusal: they take
     their own path, never create a live agent, and a live.start on the wire

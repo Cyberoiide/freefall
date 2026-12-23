@@ -17,6 +17,7 @@ use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::protocol::brain::Speaker;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -409,6 +410,11 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_START, &json!({}))
     }
 
+    /// Live mode off: the brain ends the realtime session.
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
     /// After Esc twice (or the stop key), take requests again in the same
     /// session. Nothing queued survives the stop.
     pub fn resume(&mut self) {
@@ -630,6 +636,26 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(t) => {
                 let v = json!({ "ev": "task", "state": t.state, "title": t.title });
                 self.tell(v);
+            }
+            // Fork (MYS-404): Live mode on the overlay, as the macOS companion
+            // shows it: what the user says, what the agent answers.
+            BrainEvent::LiveState(l) => {
+                self.tell(json!({ "ev": "live", "on": l.on, "error": l.error }));
+            }
+            BrainEvent::LiveTranscript(t) => {
+                // live-say, not say: --speak speaks every say, and Live sends
+                // its answer again each time it grows.
+                let ev = if t.role == Speaker::User {
+                    "transcript"
+                } else {
+                    "live-say"
+                };
+                self.tell(json!({ "ev": ev, "text": t.text }));
+            }
+            BrainEvent::LiveActivity(a) => {
+                if a.who == Speaker::User {
+                    self.tell(json!({ "ev": "hearing", "active": a.active }));
+                }
             }
             BrainEvent::Other(_) => {}
         }

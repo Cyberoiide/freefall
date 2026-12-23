@@ -96,6 +96,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_fast_path",
         "confirmations",
         "drive_allowed",
+        "live_allowed",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -273,6 +274,11 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Fork (MYS-404): Live mode streams the microphone to live_provider. With
+    # an on-device speech model (stt = "parakeet:v3") the brain refuses Live,
+    # as if the voice had to stay on this computer; true allows it, while
+    # push to talk stays on device. The whisper-local switch still refuses.
+    live_allowed: bool = False
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

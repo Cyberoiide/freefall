@@ -18,6 +18,7 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::protocol::brain::Speaker;
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -323,17 +324,41 @@ pub enum Control {
     /// Fork (MYS-407): the user's answer to the confirmation on screen,
     /// and when the key arrived.
     Confirm(bool, Instant),
+    /// Live mode on or off (fork, MYS-404): while on, the microphone streams
+    /// all the time to a realtime model that acts while the user talks.
+    Live(bool),
 }
 
 /// How often a `--listen` session sends a frame: the brain sees the screen
 /// as it changes instead of once a second.
 pub const LISTEN_FRAME_EVERY: Duration = Duration::from_millis(200);
 
+/// Fork (MYS-404): set when Live ended without the Live key (the brain
+/// refused it or lost it, a stop, Esc twice). The microphone thread takes it
+/// and leaves Live, so its stream stops and the talk keys work again.
+static LIVE_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Live ended since the last call (the microphone thread asks).
+pub fn take_live_ended() -> bool {
+    LIVE_ENDED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Who gets the microphone and the screen while Live runs `provider`, the
+/// line printed when it starts (the session's disclosure names no Live model).
+fn live_disclosure(provider: &str) -> String {
+    match disclosure::recipient(provider, &disclosure::env_base_url) {
+        Some(who) => format!("live: {provider}: the microphone and the screen go to {who}"),
+        None => format!("live: {provider}: nothing leaves this computer"),
+    }
+}
+
 /// Stay connected and take request after request: typed ones, push to talk
-/// and, with `live`, a realtime model that hears the microphone and acts
-/// while the user talks. Esc twice (or the stop key) stops what runs; the
-/// next request starts again. Ends only on an error or when `controls`
+/// and, with Live on, a realtime model that hears the microphone and acts
+/// while the user talks (`Control::Live` switches it; `live` only names
+/// the start). Esc twice (or the stop key) stops what runs, Live included;
+/// the next request starts again. Ends only on an error or when `controls`
 /// closes.
+#[allow(clippy::too_many_arguments)] // fork: one call site, the Linux --listen
 pub fn run_listen(
     client_name: &str,
     a: &Args,
@@ -345,6 +370,10 @@ pub fn run_listen(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     use std::sync::mpsc::TryRecvError;
+    // `live`: Live is on (what the user asked, until the brain or a stop ends
+    // it). `mic_live`: the microphone streams for Live (its last Control::Live).
+    let mut live = live;
+    let mut mic_live = false;
 
     let mut cfg = ClientConfig::new(client_name);
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
@@ -386,6 +415,12 @@ pub fn run_listen(
     let mut was_stopped = false;
     loop {
         c.poll_user()?;
+        if live && c.stopped() {
+            // Esc twice or the stop key: the brain ended Live with the stop.
+            live = false;
+            talking = false;
+            LIVE_ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Everything the user did since the last turn, in order.
         loop {
             let control = match controls.try_recv() {
@@ -393,14 +428,17 @@ pub fn run_listen(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err("the control channel closed".into()),
             };
-            // A stop lasts until the user asks for something new.
-            if c.stopped() && !matches!(control, Control::AudioEnd | Control::Confirm(..)) {
+            // A stop lasts until the user asks for something new. The stop
+            // ended Live: its stream asks for nothing, the Live key does.
+            let asks = match &control {
+                Control::AudioEnd | Control::Confirm(..) | Control::Live(false) => false,
+                Control::Audio(_) => !mic_live,
+                Control::Text(_) | Control::Live(true) => true,
+            };
+            if c.stopped() && asks {
                 c.resume();
                 was_stopped = false;
                 output("resumed".into());
-                if live {
-                    c.live_start()?; // a no-op on the brain while Live still runs
-                }
             }
             match control {
                 Control::Text(text) => {
@@ -410,7 +448,10 @@ pub fn run_listen(
                     c.send_text(&text)?;
                 }
                 Control::Audio(pcm) => {
-                    if !talking && !live {
+                    if mic_live && !live {
+                        continue; // the stream's tail after Live ended: nobody hears it
+                    }
+                    if !talking && !mic_live {
                         talking = true;
                         output("talking...".into());
                     }
@@ -418,6 +459,19 @@ pub fn run_listen(
                 }
                 Control::Confirm(yes, at) => {
                     c.answer_confirm(yes, at)?;
+                }
+                Control::Live(on) => {
+                    mic_live = on;
+                    talking = false;
+                    if on != live {
+                        live = on;
+                        if on {
+                            c.live_start()?;
+                        } else {
+                            c.live_stop()?;
+                        }
+                        output(format!("live: {}", if on { "starting" } else { "stopping" }));
+                    }
                 }
                 Control::AudioEnd => {
                     talking = false;
@@ -436,6 +490,32 @@ pub fn run_listen(
             match c.pump(wait)? {
                 Some(BrainEvent::TaskUpdated(t)) => output(format!("task {}: {}", t.state, t.title)),
                 Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+                Some(BrainEvent::LiveState(l)) => {
+                    // Off with an error (refused, lost): Live ends here too,
+                    // and live.stop, after the stream on the wire, tells the
+                    // brain to drop what of it reached push to talk. A plain
+                    // off answers this client's own stop, maybe late (closing
+                    // Gemini takes seconds): Live may be on again since. On
+                    // after the user switched it off before it started:
+                    // switch it off again.
+                    if !l.on && l.error.is_some() && live {
+                        live = false;
+                        talking = false;
+                        LIVE_ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+                        c.live_stop()?;
+                    } else if l.on && !live {
+                        c.live_stop()?;
+                    }
+                    output(match (l.on, &l.error) {
+                        (true, _) => live_disclosure(l.provider.as_deref().unwrap_or("the Live model")),
+                        (false, Some(e)) => format!("live off: {e}"),
+                        (false, None) => "live off".into(),
+                    })
+                }
+                Some(BrainEvent::LiveTranscript(t)) if t.is_final == Some(true) => {
+                    let who = if t.role == Speaker::User { "you" } else { "agent" };
+                    output(format!("{who}: {}", t.text))
+                }
                 Some(_) => {}
                 None => break,
             }

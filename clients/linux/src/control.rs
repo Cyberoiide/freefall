@@ -7,14 +7,17 @@
 //!
 //! - `talk-start` / `talk-end`: push to talk (bind the press and the release)
 //! - `talk`: push to talk as a toggle (one key, press to start and to end)
-//! - `stop`: stop everything, as Esc twice (and answer a confirmation no)
+//! - `stop`: stop everything, as Esc twice (and answer a confirmation no;
+//!   Live mode too)
 //! - `confirm-yes` / `confirm-no`: answer the confirmation on screen
+//! - `live`: Live mode on or off (fork, MYS-404): the microphone streams to
+//!   a realtime model that acts while the user talks
 //! - `text REQUEST`: a typed request
 //!
 //! The microphone (`pw-record`, PCM16 24 kHz mono) records while the client
 //! runs, so a talk starts without a start-up delay and keeps the word said
 //! with the key press: the last [`PREROLL_MS`] go out first. Nothing recorded
-//! leaves this process except during a talk (or all the time in Live mode).
+//! leaves this process except during a talk (or all the time Live is on).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -43,6 +46,8 @@ const IDLE: u8 = 0;
 const TALK: u8 = 1;
 /// Throw the talk away without running it (the stop key).
 const CANCEL: u8 = 2;
+/// Live mode: stream everything, a talk never ends by itself.
+const LIVE: u8 = 3;
 
 /// The FIFO the key bindings write to.
 pub fn fifo_path() -> Result<PathBuf, String> {
@@ -63,6 +68,7 @@ pub enum Ctl {
     Stop,
     ConfirmYes,
     ConfirmNo,
+    Live,
     Text(String),
 }
 
@@ -76,6 +82,7 @@ pub fn parse(line: &str) -> Option<Ctl> {
         "stop" => Some(Ctl::Stop),
         "confirm-yes" => Some(Ctl::ConfirmYes),
         "confirm-no" => Some(Ctl::ConfirmNo),
+        "live" => Some(Ctl::Live),
         "text" if !rest.trim().is_empty() => Some(Ctl::Text(rest.trim().to_string())),
         _ => None,
     }
@@ -83,8 +90,9 @@ pub fn parse(line: &str) -> Option<Ctl> {
 
 /// Start the FIFO reader and the microphone. `stop` gets the stop key (it
 /// feeds the session's user monitor, so a stop is Esc twice); `controls`
-/// gets the requests and the audio. `live`: the microphone streams all the
-/// time and the talk keys do nothing.
+/// gets the requests and the audio. `live`: Live mode from the start. While
+/// Live is on the microphone streams all the time and the talk keys do
+/// nothing; `live` switches it, `stop` ends it.
 pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Result<PathBuf, String> {
     let path = fifo_path()?;
     make_fifo(&path)?;
@@ -95,13 +103,13 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
         .write(true)
         .open(&path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let state = Arc::new(AtomicU8::new(if live { TALK } else { IDLE }));
+    let state = Arc::new(AtomicU8::new(if live { LIVE } else { IDLE }));
     let mic_state = state.clone();
     let mic_controls = controls.clone();
     std::thread::Builder::new()
         .name("freefall-mic".into())
         .spawn(move || {
-            let ended = record(mic_state, mic_controls, live);
+            let ended = record(mic_state, mic_controls);
             crate::speech::listening(false); // no talk goes on without a microphone
             if let Err(e) = ended {
                 eprintln!("microphone: {e} (typed requests still work: echo 'text ...' > the control FIFO)");
@@ -113,13 +121,20 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
         .spawn(move || {
             for line in BufReader::new(fifo).lines() {
                 let Ok(line) = line else { return };
+                let live = state.load(Ordering::SeqCst) == LIVE;
                 match parse(&line) {
                     Some(Ctl::Stop) => {
                         crate::speech::stop();
-                        if !live {
-                            state.store(CANCEL, Ordering::SeqCst);
-                        }
+                        // The stop ends Live on the brain: the stream stops too.
+                        state.store(if live { IDLE } else { CANCEL }, Ordering::SeqCst);
                         if stop.send(Signal::Stop).is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ctl::Live) => state.store(if live { IDLE } else { LIVE }, Ordering::SeqCst),
+                    Some(Ctl::Text(text)) => {
+                        crate::speech::stop();
+                        if controls.send(Control::Text(text)).is_err() {
                             return;
                         }
                     }
@@ -148,12 +163,6 @@ pub fn start(stop: Sender<Signal>, controls: Sender<Control>, live: bool) -> Res
                             TALK
                         };
                         state.store(next, Ordering::SeqCst);
-                    }
-                    Some(Ctl::Text(text)) => {
-                        crate::speech::stop();
-                        if controls.send(Control::Text(text)).is_err() {
-                            return;
-                        }
                     }
                     None => eprintln!("control: unknown command {line:?}"),
                 }
@@ -186,7 +195,7 @@ fn make_fifo(path: &PathBuf) -> Result<(), String> {
 /// The microphone loop: keep the pre-roll, send the talk, end it.
 /// `FREEFALL_MIC_CMD` replaces `pw-record` with a shell command that writes
 /// the same raw PCM16 24 kHz mono to stdout (another recorder, a test file).
-fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result<(), String> {
+fn record(state: Arc<AtomicU8>, controls: Sender<Control>) -> Result<(), String> {
     let mut cmd = match std::env::var("FREEFALL_MIC_CMD") {
         Ok(sh) if !sh.trim().is_empty() => {
             let mut c = Command::new("sh");
@@ -217,7 +226,7 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         .spawn()
         .map_err(|e| format!("microphone recorder: {e}"))?;
     let mut out = child.stdout.take().ok_or("the recorder has no stdout")?;
-    let mut talk = Talk::new(live);
+    let mut talk = Talk::new();
     let overlay = crate::overlay::Sink::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -225,6 +234,10 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         if n == 0 {
             let _ = child.wait();
             return Err("pw-record ended".into());
+        }
+        if freefall_client_core::runner::take_live_ended() {
+            // Live ended without the Live key (refused, lost, a stop): leave it.
+            let _ = state.compare_exchange(LIVE, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
         let mut wanted = state.load(Ordering::SeqCst);
         if wanted == TALK && talk.too_long() {
@@ -234,8 +247,8 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         if wanted == CANCEL {
             let _ = state.compare_exchange(CANCEL, IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
-        let was_on = talk.on.is_some();
-        if !was_on && wanted == IDLE && crate::speech::speaking() {
+        let (was_on, was_live) = (talk.on.is_some(), talk.live);
+        if !was_on && !was_live && wanted == IDLE && crate::speech::speaking() {
             // The room is the agent's own voice (--speak): keep none of it.
             talk.forget();
             continue;
@@ -243,14 +256,15 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
         let out = talk.chunk(&buf[..n], wanted);
         crate::speech::listening(talk.on.is_some());
         if let Some(o) = &overlay {
+            // Live has no talks: the brain's live events set the overlay's state.
             match (was_on, talk.on.is_some()) {
-                (false, true) => {
+                (false, true) if !talk.live => {
                     o.send(&serde_json::json!({ "ev": "talk", "on": true }));
                 }
-                (true, false) => {
+                (true, false) if !was_live => {
                     o.send(&serde_json::json!({ "ev": "talk", "on": false }));
                 }
-                (true, true) => {
+                (_, true) => {
                     o.send(&serde_json::json!({ "ev": "level", "db": dbfs(&buf[..n]) }));
                 }
                 _ => {}
@@ -272,6 +286,7 @@ fn record(state: Arc<AtomicU8>, controls: Sender<Control>, live: bool) -> Result
 pub struct Talk {
     preroll: VecDeque<u8>,
     on: Option<Instant>,
+    /// Live mode is on (the last chunk wanted LIVE).
     live: bool,
     /// The room's level (dBFS), learned while nobody talks.
     floor: f64,
@@ -304,12 +319,18 @@ pub fn dbfs(pcm: &[u8]) -> f64 {
     20.0 * (rms / 32768.0).log10()
 }
 
+impl Default for Talk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Talk {
-    pub fn new(live: bool) -> Self {
+    pub fn new() -> Self {
         Talk {
             preroll: VecDeque::with_capacity(BYTES_PER_SECOND * PREROLL_MS / 1000),
             on: None,
-            live,
+            live: false,
             floor: -50.0,
             speech_ms: 0,
             quiet_ms: 0,
@@ -343,17 +364,25 @@ impl Talk {
 
     /// What one recorded chunk turns into. `AudioEnd` while `wanted` is
     /// TALK means the talk ended by itself (the caller sets the keys back).
+    /// Live switching on or off comes first, before any audio of this chunk.
     pub fn chunk(&mut self, pcm: &[u8], wanted: u8) -> Vec<Control> {
         let mut out = Vec::new();
+        if (wanted == LIVE) != self.live {
+            self.live = wanted == LIVE;
+            out.push(Control::Live(self.live));
+            if !self.live {
+                self.on = None; // a Live stream has no end of talk to send
+            }
+        }
         match (self.on.is_some(), wanted) {
-            (false, TALK) => {
+            (false, TALK | LIVE) => {
                 self.on = Some(Instant::now());
                 (self.speech_ms, self.quiet_ms) = (0, 0);
                 let mut first: Vec<u8> = self.preroll.drain(..).collect();
                 first.extend_from_slice(pcm);
                 out.push(Control::Audio(first));
             }
-            (true, TALK) => {
+            (true, TALK | LIVE) => {
                 out.push(Control::Audio(pcm.to_vec()));
                 if !self.live && self.heard_the_end(pcm) {
                     self.on = None;
@@ -399,7 +428,7 @@ mod tests {
 
     #[test]
     fn a_talk_starts_with_the_preroll_and_ends_once() {
-        let mut t = Talk::new(false);
+        let mut t = Talk::new();
         let quiet = vec![1u8; CHUNK];
         for _ in 0..50 {
             assert!(t.chunk(&quiet, IDLE).is_empty());
@@ -421,7 +450,7 @@ mod tests {
             .flat_map(|i| (if i % 2 == 0 { 8000i16 } else { -8000 }).to_le_bytes())
             .collect();
         let quiet = vec![0u8; CHUNK];
-        let mut t = Talk::new(false);
+        let mut t = Talk::new();
         for _ in 0..20 {
             t.chunk(&quiet, IDLE);
         }
@@ -438,8 +467,34 @@ mod tests {
     }
 
     #[test]
+    fn live_streams_until_switched_off_and_never_ends_a_talk() {
+        let quiet = vec![0u8; CHUNK];
+        let mut t = Talk::new();
+        assert!(t.chunk(&quiet, IDLE).is_empty());
+        match t.chunk(&quiet, LIVE).as_slice() {
+            [Control::Live(true), Control::Audio(first)] => assert_eq!(first.len(), 2 * CHUNK),
+            other => panic!("{other:?}"),
+        }
+        // Long quiet never ends it, nor does the talk time limit.
+        for _ in 0..(NO_SPEECH_MS / 20 + 10) {
+            assert_eq!(t.chunk(&quiet, LIVE), vec![Control::Audio(quiet.clone())]);
+        }
+        assert!(!t.too_long());
+        // Off: no AudioEnd (the brain would transcribe the Live stream).
+        assert_eq!(t.chunk(&quiet, IDLE), vec![Control::Live(false)]);
+        assert!(t.chunk(&quiet, IDLE).is_empty());
+        // A talk going Live keeps streaming; the brain drops the talk.
+        t.chunk(&quiet, TALK);
+        assert_eq!(
+            t.chunk(&quiet, LIVE),
+            vec![Control::Live(true), Control::Audio(quiet.clone())]
+        );
+        assert_eq!(parse("live"), Some(Ctl::Live));
+    }
+
+    #[test]
     fn a_cancelled_talk_sends_no_end() {
-        let mut t = Talk::new(false);
+        let mut t = Talk::new();
         assert_eq!(t.chunk(&[2u8; CHUNK], TALK).len(), 1);
         assert!(t.chunk(&[2u8; CHUNK], CANCEL).is_empty());
         assert!(t.chunk(&[2u8; CHUNK], IDLE).is_empty());

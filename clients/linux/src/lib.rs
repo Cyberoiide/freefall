@@ -202,7 +202,7 @@ pub fn run_listen_real(a: &Args, live: bool, mut output: impl FnMut(String)) -> 
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     if let Ok(path) = control::fifo_path() {
         output(format!(
-            "controls: echo talk-start|talk-end|talk|stop|confirm-yes|confirm-no|'text REQUEST' > {}",
+            "controls: echo talk-start|talk-end|talk|stop|confirm-yes|confirm-no|live|'text REQUEST' > {}",
             path.display()
         ));
     }
