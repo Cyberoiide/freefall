@@ -5,6 +5,9 @@
 # A toggle, not hold to talk: sway fires the release binding of a Super
 # combo early, which cut talks to their first word.
 bindsym --no-repeat $mod+z exec timeout 1 sh -c 'echo talk > "$XDG_RUNTIME_DIR/freefall.ctl"'
+# Super+Shift+Z: Live mode on or off (MYS-404). While on, the microphone and
+# the screen stream to the Live model (Gemini), which acts while you talk.
+bindsym --no-repeat $mod+Shift+z exec timeout 1 sh -c 'echo live > "$XDG_RUNTIME_DIR/freefall.ctl"'
 bindsym $mod+Escape exec timeout 1 sh -c 'echo stop > "$XDG_RUNTIME_DIR/freefall.ctl"'
 # Before a risky step (send, delete, pay, a password) the companion asks
 # with a countdown: Super+Y does it, Super+Shift+N cancels it (Super+N

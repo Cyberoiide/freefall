@@ -7,6 +7,8 @@ After=graphical-session.target
 ExecStart=%h/Developer/freefall/.venv/bin/freefall serve --runs-dir %h/.local/state/freefall/runs
 # The local magpie gateway needs no key; the Anthropic adapter wants one set.
 Environment=ANTHROPIC_API_KEY=magpie-local
+# Live mode's key (GEMINI_API_KEY=...), mode 600, never in git (MYS-404).
+EnvironmentFile=-%h/.local/state/freefall/secrets.env
 Restart=on-failure
 RestartSec=2
 

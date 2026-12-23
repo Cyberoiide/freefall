@@ -15,7 +15,7 @@ from freefall.config import Config
 from freefall.elements import ElementStore
 from freefall.live import Resolver, make_backend, match_ax
 from freefall.live.agent import QUEUED_AFTER_DENY, LiveAgent, act_failed, voiced
-from freefall.live.base import LiveEvent, Usage, resample_pcm16
+from freefall.live.base import LiveEvent, SpeechGate, Usage, resample_pcm16
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.gemini import GeminiLiveBackend, usage_from
 from freefall.live.openai import OpenAIRealtimeBackend
@@ -1287,6 +1287,54 @@ def test_gemini_text_on_the_interrupted_message_does_not_start_the_next_reply():
     assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Okay, I stopped."]
 
 
+def test_gemini_sends_speech_with_its_lead_in_and_ends_it_after_the_tail():
+    """Fork (MYS-404): room noise stays here; speech goes up with 300 ms from
+    before it, 1 s of tail, then audioStreamEnd."""
+    b = GeminiLiveBackend(api_key="k")
+    b.session = AsyncMock()
+    room = tone(0.02, amp=0.01, rate=16000)  # about -43 dBFS, a laptop mic's hiss
+
+    async def feed(pcm, n):
+        for _ in range(n):
+            await b.send_audio(pcm, 16000)
+
+    asyncio.run(feed(room, 100))
+    assert b.session.send_audio.await_count == 0
+    asyncio.run(feed(tone(0.02, rate=16000), 10))
+    first = b.session.send_audio.await_args_list[0].args[0]
+    assert len(first) == len(room) * 16  # 300 ms of lead-in, then the speech
+    asyncio.run(feed(room, 49))
+    assert b.session.send_audio_end.await_count == 0
+    asyncio.run(feed(room, 1))
+    assert b.session.send_audio_end.await_count == 1
+    sent = b.session.send_audio.await_count
+    asyncio.run(feed(room, 50))
+    assert b.session.send_audio.await_count == sent
+
+
+def test_gemini_sends_wide_frames_smaller():
+    from freefall.live.gemini import SEND_MAX_W
+    from freefall.types import Frame
+
+    b = GeminiLiveBackend(api_key="k")
+    b.session = AsyncMock()
+    buf = BytesIO()
+    Image.new("RGB", (1280, 800), "white").save(buf, "JPEG")
+    asyncio.run(b.send_frame(Frame(buf.getvalue(), 1280, 800, 0.0, seq=7)))
+    sent = b.session.send_frame.await_args.args[0]
+    assert (sent.width, sent.height, sent.seq) == (SEND_MAX_W, 480, 7)
+    assert Image.open(BytesIO(sent.jpeg)).size == (SEND_MAX_W, 480)
+
+
+def test_speech_gate_follows_a_quieter_room_down():
+    g = SpeechGate(16000)
+    for _ in range(5):
+        g.feed(tone(0.02, amp=0.02, rate=16000))
+    for _ in range(30):
+        assert g.feed(silence(0.02, rate=16000) + b"") == (b"", False)
+    assert g.feed(tone(0.02, amp=0.01, rate=16000))[0]  # now 10 dB over the room
+
+
 def test_gemini_backend_resamples_audio_to_16khz():
     b = GeminiLiveBackend(api_key="k")
     b.session = AsyncMock()
@@ -1327,6 +1375,32 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
         await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_live_stop_drops_live_audio_that_reached_push_to_talk(monkeypatch):
+    """Fork (MYS-404): a refused Live start leaves the client streaming for a
+    round trip; that audio lands in the push to talk recording. The client
+    sends live.stop after its stream, and the brain drops it there."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    async def run():
+        s, _ = local_session()
+        s.owner = True
+        s.emit = AsyncMock()
+        s.feed_early = lambda payload: None
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {"provider": "gemini-live:gemini-4-live"}}))
+            assert s.live is None
+            s.media(bytes([2]) + b"\0" * 12 + tone(0.04))
+            kept = len(s.audio)
+            await s.receive(json.dumps({"type": "live.stop", "data": {}}))
+            return kept, len(s.audio)
+        finally:
+            await s.close()
+
+    kept, after = asyncio.run(run())
+    assert kept > 0 and after == 0
 
 
 def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys):

@@ -11,7 +11,9 @@ $XDG_RUNTIME_DIR/freefall-overlay.sock:
   talk {on}, level {db}, task {state,title}, label {label}, say {text,ms}, say-end,
   error {code,text}, move {x,y}, click {x,y}, type {text}, key {keys},
   scroll, open {target}, stopped, confirm {id,summary,seconds},
-  confirm-done {id,approved}, pointer {x,y}.
+  confirm-done {id,approved}, pointer {x,y}; Live mode (MYS-404): live {on,error},
+  transcript {text} (what the user says), live-say {text} (what the Live model
+  answers; --speak never speaks it), hearing {active} (the user speaks).
 
 A confirmation shows the Mac's confirm pill (BuddyViews.ConfirmPill) in
 place of the state pill. The overlay takes no clicks: the user answers with
@@ -201,6 +203,7 @@ class Buddy:
         self.state, self.prev, self.changed = "idle", "idle", time.monotonic()
         self.text = ""
         self.talking = False
+        self.live = False
         self.raw, self.level = 0.0, 0.0
         self.pointer = None
         self.live = False  # pointer events arrive (the input relay runs)
@@ -246,8 +249,8 @@ class Buddy:
         elif kind == "label":
             word = ev.get("label", "")
             mapping = {"Thinking": "thinking", "Working": "working", "Paused": "paused", "Waiting for you": "waiting"}
-            if word == "Listening" and self.talking:
-                self.set_state("listening")
+            if word == "Listening" and (self.talking or self.live):
+                self.set_state("listening", "Live" if self.live else None)
             elif word in mapping:
                 self.set_state(mapping[word])
             elif self.state not in ("done", "error", "paused"):
@@ -269,6 +272,25 @@ class Buddy:
             b = self.bubble
             if b and b["ms"]:
                 b["ms"] = min(b["ms"], (time.monotonic() - b["start"]) * 1000)
+        elif kind == "live":
+            self.live = bool(ev.get("on"))
+            if ev.get("error"):
+                self.set_state("error", short(ev["error"], 40))
+            elif self.live:
+                self.set_state("listening", "Live")
+            elif self.state == "listening":
+                self.set_state("idle")
+        elif kind in ("transcript", "live-say"):
+            # Live sends a line again each time it grows: grow the bubble, never restart it.
+            text = " ".join(str(ev.get("text", "")).split())
+            b, want = self.bubble, "transcript" if kind == "transcript" else "say"
+            if b and b["kind"] == want and text.startswith(b["text"]):
+                b["text"] = text
+            else:
+                self.say(text, want)
+        elif kind == "hearing":
+            if ev.get("active") and self.state in ("idle", "listening", "done"):
+                self.set_state("listening", "Live" if self.live else None)
         elif kind == "error":
             self.set_state("error", short(ev.get("text") or ev.get("code") or "Error", 40))
         elif kind == "stopped":
@@ -334,7 +356,8 @@ class Buddy:
         self.ripples = [r for r in self.ripples if now - r[0] < 0.6]
         if self.burst and now - self.burst > 0.7:
             self.burst = None
-        if self.bubble and self.bubble["kind"] == "say":
+        # Live has no end of talk to clear what the user said: it fades too.
+        if self.bubble and (self.bubble["kind"] == "say" or self.live):
             b = self.bubble
             if now > b["start"] + typing(b) + 3 + 0.04 * len(b["text"].split()) + 0.4:
                 self.bubble = None

@@ -10,7 +10,11 @@ resumption (past the 10-minute socket cap and the 120 s idle close).
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
+from io import BytesIO
 from typing import Any, AsyncIterator, Sequence
+
+from PIL import Image
 
 from ..providers.gemini_live import (
     DEFAULT_BASE_URL,
@@ -19,7 +23,23 @@ from ..providers.gemini_live import (
     ProviderError,
 )
 from ..types import Frame, ToolSpec
-from .base import LiveEvent, Usage, resample_pcm16
+from .base import LiveEvent, SpeechGate, Usage, resample_pcm16
+
+
+# Fork (MYS-404): the widest frame sent up. At MEDIA_RESOLUTION_LOW the model
+# sees far fewer pixels anyway, and targets are found on the full frame (the
+# Resolver), so a 1280 px desktop (~66 KB) goes up as ~25 KB.
+SEND_MAX_W = 768
+
+
+def smaller(frame: Frame, max_w: int = SEND_MAX_W) -> Frame:
+    if frame.width <= max_w:
+        return frame
+    h = max(1, round(frame.height * max_w / frame.width))
+    buf = BytesIO()
+    with Image.open(BytesIO(frame.jpeg)) as im:
+        im.convert("RGB").resize((max_w, h), Image.LANCZOS).save(buf, "JPEG", quality=70)
+    return replace(frame, jpeg=buf.getvalue(), width=max_w, height=h)
 
 
 def usage_from(meta: dict[str, Any]) -> Usage:
@@ -83,6 +103,7 @@ class GeminiLiveBackend:
         )
         self.session: GeminiLiveSession | None = None
         self.frames_sent = 0
+        self.gate = SpeechGate(self.audio_rate)  # fork (MYS-404): speech only, then audioStreamEnd
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self.session = GeminiLiveSession(
@@ -107,11 +128,14 @@ class GeminiLiveBackend:
         return s._clock() - s.last_send_at
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
-        chunk = resample_pcm16(pcm, rate, self.audio_rate)
-        await self.session.send_audio(chunk, sample_rate=self.audio_rate)
+        chunk, ended = self.gate.feed(resample_pcm16(pcm, rate, self.audio_rate))
+        if chunk:
+            await self.session.send_audio(chunk, sample_rate=self.audio_rate)
+        if ended:
+            await self.session.send_audio_end()
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        ok = await self.session.send_frame(frame, wait=False)
+        ok = await self.session.send_frame(smaller(frame), wait=False)
         if ok:
             self.frames_sent += 1
         return ok
