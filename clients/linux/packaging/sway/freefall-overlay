@@ -69,6 +69,7 @@ SURFACE = SOLID if os.environ.get("FREEFALL_SOLID") == "1" else TINT
 FONT = os.environ.get("FREEFALL_OVERLAY_FONT", "Inter, Cantarell, Noto Sans, sans")
 
 REST = (24.0, 20.0)  # tip offset from the pointer (Theme.swift:96)
+YES_KEY, NO_KEY = "Super+Y", "Super+Shift+N"  # the confirm keys in freefall.sway
 K = 120.0
 DAMP = 2 * math.sqrt(K) * 0.72
 STATES_WORD = {
@@ -580,13 +581,15 @@ class Buddy:
         remaining = max(0.0, c["total"] - (now - c["start"]))
         secs = math.ceil(remaining)
         num, nw, nh = layout(cr, str(secs), 11, Pango.Weight.SEMIBOLD, font=MONO)
-        inn, iw, ih = layout(cr, "in %d s" % secs, 12)
-        can, cw, chh = layout(cr, "Cancel", 12, Pango.Weight.SEMIBOLD)
-        nowl, ow, oh = layout(cr, "Now", 12, Pango.Weight.SEMIBOLD)
+        # The overlay takes no clicks: the buttons name their keys
+        # (freefall.sway), and the countdown says it ends in a no.
+        inn, iw, ih = layout(cr, "cancels in %d s" % secs, 12)
+        can, cw, chh = layout(cr, "Cancel  " + NO_KEY, 12, Pango.Weight.SEMIBOLD)
+        nowl, ow, oh = layout(cr, "Now  " + YES_KEY, 12, Pango.Weight.SEMIBOLD)
         ring, gap, pad = 22, 8, 6
         # Width fixed by the widest "in N s" of this countdown, so the pill
         # does not shrink every second (SwiftUI: monospaced digits).
-        iw = max(iw, layout(cr, "in %d s" % math.ceil(c["total"]), 12)[1])
+        iw = max(iw, layout(cr, "cancels in %d s" % math.ceil(c["total"]), 12)[1])
         rest = pad + ring + gap + gap + iw + gap + 0.5 + gap + (cw + 18) + gap + (ow + 18) + pad
         # One line as on the Mac when it fits; else wrapped, never cut: the
         # user approves what this says (up to 6 lines, then ellipsized).
@@ -662,6 +665,9 @@ class Buddy:
         flip = cx + 24 + 240 > self.w
         x = cx - 16 - w if flip else cx + 16
         y = cy - h / 2 + dy
+        # Kept on screen: the pointer is an estimate and can sit at an edge.
+        x = min(max(16, x), self.w - 16 - w)
+        y = min(max(16, y), self.h - 16 - h)
         cr.push_group()
 
         def shape():
