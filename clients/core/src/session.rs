@@ -22,6 +22,7 @@ use crate::protocol::brain::Speaker;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
+use crate::typed::without_typed_text;
 
 mod drawing;
 
@@ -43,6 +44,9 @@ pub struct ClientConfig {
     /// Fork (MYS-410): send the `draw` capability and show draw lines and
     /// `point` through `notify` (the sway overlay). `--listen` only.
     pub draw: bool,
+    /// Black out password manager windows in every frame (on by default;
+    /// `--show-password-managers` turns it off).
+    pub hide_password_managers: bool,
 }
 
 impl ClientConfig {
@@ -56,6 +60,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             draw: false,
+            hide_password_managers: true,
         }
     }
 }
@@ -92,6 +97,49 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// A key name as the planner reads it: Return or Space, under any alias.
+fn submit_key(key: &str) -> Option<&'static str> {
+    match key {
+        "return" | "enter" | "ret" | "↩" => Some("return"),
+        "space" | "spacebar" => Some("space"),
+        _ => None,
+    }
+}
+
+/// Lines whose keys go into the focused field: typing, Return with any
+/// modifiers (Ctrl+Return can submit a form), Space with Shift at most
+/// (Ctrl+Space and Win+Space are shortcuts), pressed or held.
+fn into_focused_field(line: &Line) -> bool {
+    match line {
+        Line::Type { .. } => true,
+        Line::Press { keys } => {
+            keys.iter().any(|k| submit_key(k) == Some("return"))
+                || (keys.iter().any(|k| submit_key(k) == Some("space"))
+                    && keys.iter().all(|k| submit_key(k) == Some("space") || k == "shift"))
+        }
+        Line::Hold { key } => submit_key(key).is_some(),
+        _ => false,
+    }
+}
+
+/// Typed text that leaves the field (Tab, backtab, Escape or another control
+/// character but a line break) and then types or presses more.
+fn leaves_field_then_types(line: &Line) -> bool {
+    let Line::Type { text } = line else {
+        return false;
+    };
+    let breaks = ['\n', '\r'];
+    match text
+        .char_indices()
+        .find(|(_, ch)| ch.is_control() && !breaks.contains(ch))
+    {
+        Some((i, ch)) => text[i + ch.len_utf8()..]
+            .chars()
+            .any(|c| breaks.contains(&c) || !c.is_control()),
+        None => false,
+    }
+}
 
 // A --listen session sends 5 frames a second; a slow model answers about
 // a frame up to ~10 s old, which must still map (fork). A step the user
@@ -221,6 +269,12 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// The last pixel click this client posted, with the frame it was in:
+    /// a password field under it has focus for the `type` after it.
+    clicked: Option<((i64, i64), Mapping)>,
+    /// The last element line acted on a password field (`focus #N`,
+    /// `press #N`, a confirmed `type #N`).
+    secure_focus: bool,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -266,6 +320,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            clicked: None,
+            secure_focus: false,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -449,13 +505,18 @@ impl<T: Transport> Client<T> {
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
-        let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
+        let mut plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));
                 return Ok(false);
             }
         };
+        if self.cfg.hide_password_managers {
+            // Read before the grab; the backend reads again after it (CapturePlan::hidden_after_grab).
+            plan.hide = privacy::hidden_rects(&self.b.capture.password_manager_windows(), plan.region);
+            plan.hide_password_managers = true;
+        }
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
@@ -583,8 +644,9 @@ impl<T: Transport> Client<T> {
                 self.tell(json!({ "ev": "say", "text": s.text }));
             }
             BrainEvent::Error(e) => {
-                self.log.push(format!("brain error {}: {}", e.code, e.message));
-                self.tell(json!({ "ev": "error", "code": e.code, "text": e.message }));
+                self.log
+                    .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+                self.tell(json!({ "ev": "error", "code": e.code, "text": without_typed_text(&e.message) }));
             }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
@@ -614,7 +676,9 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                // The summary is the line asked about: a typed value prints as its length.
+                self.log
+                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
@@ -779,28 +843,84 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        let posted = self.b.input.post(&events, self.cfg.mode, target);
+        // Fail closed: typing into a password field needs the user's yes on
+        // this very line, whatever the brain could name. Nothing is typed;
+        // the brain asks and sends the line again with `confirmed`.
+        // Return submits the field and Space presses what has focus, so they
+        // need the yes too; text that leaves the field with Tab and goes on
+        // lands in a field this read never saw, so it needs one whatever the
+        // focus (found in review).
+        if c.confirmed != Some(true)
+            && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
+        {
+            return Err(privacy::SECURE_FIELD.into());
+        }
+        let via = self.post(&c.cmd_id, &events, target)?;
+        match line {
+            Line::Click { x, y, .. } | Line::Double { x, y } => {
+                self.clicked = Some(((x, y), mapping));
+                self.secure_focus = false;
+            }
+            _ => {}
+        }
+        Ok(json!({ "via": via }))
+    }
+
+    fn post(
+        &mut self,
+        cmd_id: &str,
+        events: &[plan::PlannedEvent],
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        let posted = self.b.input.post(events, self.cfg.mode, target);
         self.agent_posted();
-        match posted {
-            Ok(via) => Ok(json!({ "via": via })),
+        posted.inspect_err(|e| {
+            // Part of the events may have gone out: let go of anything
+            // the agent still holds before reporting the failure.
+            let released = self.release_input();
+            if !released.is_empty() {
+                self.log.push(format!("released after a failed post: {released:?}"));
+            }
+            if self.cfg.platform.as_deref() == Some("windows")
+                && self.cfg.mode == Mode::Background
+                && e == "off_target_window"
+                && let Some(hint) = refusal_hint(events)
+            {
+                self.refusals.push(InputRefusal {
+                    cmd_id: cmd_id.to_string(),
+                    hint,
+                });
+            }
+        })
+    }
+
+    /// Whether keys would land in a password field of the bound target: the
+    /// last element line focused one, it has keyboard focus, or the last
+    /// click landed in one. Reads roles, frames and focus only (no value).
+    /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
+    /// to read it for counts as a password field. Without a target nothing
+    /// is read (no other app's tree): Background needs a target, and this
+    /// client refuses Drive, so it counts as one too.
+    fn types_into_secure(&mut self) -> bool {
+        if self.secure_focus {
+            return true;
+        }
+        let Some(target) = self.binding() else {
+            return true;
+        };
+        let (clicked, m) = match self.clicked {
+            Some((p, m)) => (Some(p), m),
+            None => match self.frames.back() {
+                Some((_, m)) => (None, *m),
+                None => return true,
+            },
+        };
+        match self.b.ax.tree(target, m.region, m.frame) {
+            Ok(tree) => privacy::types_into_secure(&tree, target, clicked),
             Err(e) => {
-                // Part of the events may have gone out: let go of anything
-                // the agent still holds before reporting the failure.
-                let released = self.release_input();
-                if !released.is_empty() {
-                    self.log.push(format!("released after a failed post: {released:?}"));
-                }
-                if self.cfg.platform.as_deref() == Some("windows")
-                    && self.cfg.mode == Mode::Background
-                    && e == "off_target_window"
-                    && let Some(hint) = refusal_hint(&events)
-                {
-                    self.refusals.push(InputRefusal {
-                        cmd_id: c.cmd_id.clone(),
-                        hint,
-                    });
-                }
-                Err(e)
+                self.log
+                    .push(format!("focus read failed, counted as a password field: {e}"));
+                true
             }
         }
     }
@@ -956,6 +1076,14 @@ impl<T: Transport> Client<T> {
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
         // Dry-run above already planned it without posting anything.
+        // A password row: every element line on it would focus it (`type #N`
+        // focuses it before the keys), so in Background it is refused here,
+        // before the `secure_field` check, whether or not the line carries the
+        // yes: the user is never asked for a line that cannot run.
+        let secure_row = current.role == privacy::SECURE_ROLE;
+        if self.cfg.mode == Mode::Background && secure_row {
+            return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
+        }
         if self.cfg.mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
@@ -975,9 +1103,26 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        // Focus moves to this element (or stays where it was if acting fails).
+        self.clicked = None;
+        let secure = current.role == privacy::SECURE_ROLE;
+        if secure && let AxAction::Insert(text) = &action {
+            // Never typed into without the user's yes on this line. With it:
+            // AX focus, then the keys (a password field's value is never read
+            // or set through accessibility).
+            if c.confirmed != Some(true) {
+                return Err(privacy::SECURE_FIELD.into());
+            }
+            self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.secure_focus = true;
+            let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
+            let via = self.post(&c.cmd_id, &events, Some(target))?;
+            return Ok(json!({ "via": via, "element": read_back }));
+        }
         let acted = self.b.ax.act(target, &current, &action);
         self.agent_posted();
         let via = acted?;
+        self.secure_focus = secure;
         Ok(json!({ "via": via, "element": read_back }))
     }
 
